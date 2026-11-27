@@ -1,7 +1,7 @@
 "use client";
 
 // ** core
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 
 // ** assets / icons
@@ -15,6 +15,7 @@ import {
   ClipboardList,
   Clock,
   ExternalLink,
+  Pencil,
   FileText,
   Users,
   Wrench,
@@ -24,7 +25,7 @@ import {
 
 // ** shared components
 import { Button } from "@/components/ui/button";
-import { Badge } from "@/components/ui/badge";
+import { ApprovalStep } from "@/components/offsite/ApprovalStep";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Separator } from "@/components/ui/separator";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -42,6 +43,12 @@ import { Textarea } from "@/components/ui/textarea";
 import { ActivityTypeBadge } from "@/components/offsite/ActivityTypeBadge";
 import { OffsiteTypeDetails } from "@/components/offsite/OffsiteTypeDetails";
 
+const CreateRequestDialog = lazy(() =>
+  import("@/components/offsite/CreateRequestDialog").then((m) => ({
+    default: m.CreateRequestDialog,
+  })),
+);
+
 // ** third party
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { doc, getDoc } from "firebase/firestore";
@@ -56,6 +63,7 @@ import type { OffsiteRequestDoc } from "@/types/workOutside";
 // ** services
 import { extractWorkLocationLog } from "@/services/audit-log";
 import {
+  canApproverEditOffsite,
   getOffsiteApprovalBlock,
   OFFSITE_APPROVAL_BLOCK_MESSAGE,
   OffsiteApprovalError,
@@ -65,12 +73,6 @@ import {
 import { updateOffsiteApproval } from "@/services/workOutside";
 
 // ─── Sub-components ───────────────────────────────────────────────────────────
-
-const ROLE_LABEL: Record<string, string> = {
-  departmentHead: "ຫົວໜ້າພະແນກ",
-  hr: "ຝ່າຍ HR",
-  manager: "ຄະນະອຳນວຍການ",
-};
 
 function InfoField({
   label,
@@ -88,91 +90,6 @@ function InfoField({
         <span>{label}</span>
       </div>
       <p className="text-foreground text-sm font-medium">{value || "—"}</p>
-    </div>
-  );
-}
-
-function ApprovalStep({
-  approval,
-  index,
-  total,
-}: {
-  approval: {
-    role: string;
-    decision: string;
-    reviewedBy?: string;
-    reviewedAt?: string;
-  };
-  index: number;
-  total: number;
-}) {
-  const isApproved = approval.decision === "approved";
-  const isRejected = approval.decision === "rejected";
-  const isPending = approval.decision === "pending";
-
-  return (
-    <div className="flex items-start gap-3">
-      <div className="flex flex-col items-center">
-        <div
-          className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full border-2 text-sm font-bold transition-colors ${
-            isApproved
-              ? "border-emerald-500 bg-emerald-50 text-emerald-600 dark:bg-emerald-950"
-              : ""
-          } ${isRejected ? "border-destructive bg-destructive/10 text-destructive" : ""} ${
-            isPending
-              ? "border-muted-foreground/30 bg-muted text-muted-foreground"
-              : ""
-          }`}
-        >
-          {isApproved ? (
-            <CheckCircle2 className="h-4 w-4" />
-          ) : isRejected ? (
-            <XCircle className="h-4 w-4" />
-          ) : (
-            <span>{index + 1}</span>
-          )}
-        </div>
-        {index < total - 1 && (
-          <div
-            className={`mt-1 h-6 w-0.5 ${isApproved ? "bg-emerald-300 dark:bg-emerald-700" : "bg-muted"}`}
-          />
-        )}
-      </div>
-
-      <div className="flex-1 pb-4">
-        <div className="flex items-center justify-between gap-2">
-          <p className="text-foreground text-sm font-semibold">
-            {ROLE_LABEL[approval.role] ?? approval.role}
-          </p>
-          <Badge
-            variant={
-              isApproved ? "default" : isRejected ? "destructive" : "secondary"
-            }
-            className={`text-xs ${isApproved ? "bg-emerald-600 hover:bg-emerald-600" : ""}`}
-          >
-            {isApproved ? "ອະນຸມັດແລ້ວ" : isRejected ? "ປະຕິເສດ" : "ລໍຖ້າ"}
-          </Badge>
-        </div>
-        {approval.reviewedBy && (
-          <p className="text-muted-foreground mt-0.5 text-xs">
-            ໂດຍ: {approval.reviewedBy}
-          </p>
-        )}
-        {approval.reviewedAt && (
-          <p className="text-muted-foreground text-xs">
-            {new Date(approval.reviewedAt).toLocaleDateString("lo-LA", {
-              day: "2-digit",
-              month: "short",
-              year: "numeric",
-            })}
-          </p>
-        )}
-        {isPending && (
-          <p className="text-muted-foreground/60 mt-0.5 text-xs">
-            ຍັງບໍ່ໄດ້ດຳເນີນການ
-          </p>
-        )}
-      </div>
     </div>
   );
 }
@@ -234,6 +151,7 @@ export default function OffsiteDetailClient() {
   const [confirmed, setConfirmed] = useState(false);
   const [rejectReason, setRejectReason] = useState("");
   const [isProcessing, setIsProcessing] = useState(false);
+  const [editOpen, setEditOpen] = useState(false);
 
   const {
     data: record,
@@ -287,6 +205,8 @@ export default function OffsiteDetailClient() {
   // the requester and anyone on the trip (see getOffsiteApprovalBlock).
   const approvalBlock = record ? getOffsiteApprovalBlock(record, approver) : null;
   const canAct = record?.status === "pending" && !!pendingSlot && !approvalBlock;
+  // ຜູ້ທີ່ກົດອະນຸມັດ ແກ້ໄຂໄດ້ ຕາບໃດທີ່ຍັງ pending ແລະ HR / manager ຍັງບໍ່ຕັດສິນ
+  const canEdit = !!record && canApproverEditOffsite(record, approver.uid);
 
   async function handleConfirm() {
     if (!action || !confirmed || !record) return;
@@ -389,6 +309,17 @@ export default function OffsiteDetailClient() {
 
         {/* Status Banner */}
         <StatusBanner status={record.status} />
+
+        {canEdit && (
+          <Button
+            type="button"
+            variant="outline"
+            className="w-full gap-2"
+            onClick={() => setEditOpen(true)}
+          >
+            <Pencil className="h-4 w-4" /> ແກ້ໄຂຄຳຂໍ
+          </Button>
+        )}
 
         {/* Requester */}
         <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
@@ -608,6 +539,20 @@ export default function OffsiteDetailClient() {
             </Button>
           </div>
         </div>
+      )}
+
+      {editOpen && (
+        <Suspense fallback={null}>
+          <CreateRequestDialog
+            open={editOpen}
+            onOpenChange={setEditOpen}
+            onSuccess={() =>
+              queryClient.invalidateQueries({ queryKey: ["workOutside"] })
+            }
+            initialData={record}
+            editAs="approver"
+          />
+        </Suspense>
       )}
 
       {/* Confirm Dialog */}

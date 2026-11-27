@@ -8,6 +8,7 @@ import type { OffsiteRequestDoc, WorkOutsideRecord } from '@/types/workOutside'
 
 // ** services
 import { logAudit } from '@/services/audit-log'
+import { pickTodayOffsiteRequest } from '@/lib/offsite-today'
 import {
   getOffsiteApprovalBlock,
   OffsiteApprovalError,
@@ -130,7 +131,9 @@ export async function updateOffsiteApproval(params: {
 
       const now = new Date().toISOString()
       const updatedApprovals = approvals.map((a, i) =>
-        a && i === index ? { ...a, decision, reviewedBy, reviewedAt: now } : a,
+        a && i === index
+          ? { ...a, decision, reviewedBy, reviewedByUid: approver.uid, reviewedAt: now }
+          : a,
       )
       const status = resolveOffsiteStatus(updatedApprovals)
 
@@ -180,4 +183,28 @@ export async function updateOffsiteApproval(params: {
     })
     throw error
   }
+}
+
+// The fully-approved offsite request covering `isoDate` that lists this user,
+// or null — gates offsite check-in/out on the attendance page. The server
+// re-checks in recordCheckIn / recordCheckOut. Two queries because the rules
+// only let an employee list docs they created or appear in participantIds.
+export async function fetchTodayOffsiteRequest(
+  userUuid: string,
+  isoDate: string,
+): Promise<OffsiteRequestDoc | null> {
+  if (!userUuid) return null
+  const col = collection(db, 'workOutside')
+  const [byParticipant, byCreator] = await Promise.all([
+    getDocs(query(col, where('participantIds', 'array-contains', userUuid))),
+    getDocs(query(col, where('createdByUid', '==', userUuid))),
+  ])
+  const seen = new Set<string>()
+  const requests: OffsiteRequestDoc[] = []
+  for (const d of [...byParticipant.docs, ...byCreator.docs]) {
+    if (seen.has(d.id)) continue
+    seen.add(d.id)
+    requests.push({ id: d.id, ...d.data() } as OffsiteRequestDoc)
+  }
+  return pickTodayOffsiteRequest(requests, userUuid, isoDate)
 }

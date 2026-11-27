@@ -110,7 +110,9 @@ export interface WorkOutsideRecord {
   participantCount: number
   status: RequestStatus
   requiredApprovers: string[]
-  approvals: { role: string; decision: string; reviewedAt?: string; reviewedBy?: string }[]
+  // reviewedByUid is written by the portal's departmentHead approval (since
+  // 2026-11-26); older entries carry only the reviewer's name in reviewedBy.
+  approvals: { role: string; decision: string; reviewedAt?: string; reviewedBy?: string; reviewedByUid?: string }[]
   rejectReason: null | string
   createdAt: string
   createdBy: string

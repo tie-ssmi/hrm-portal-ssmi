@@ -10,7 +10,8 @@
 // ພະນັກງານມີສິດຕອບ ຖ້າ key ຂອງຕົນ (employeeAudienceKeys, ຄິດຈາກຂໍ້ມູນປັດຈຸບັນ) ກົງກັບ key ໃດໜຶ່ງ
 // ແລະ ບໍ່ຢູ່ໃນ form.audienceExcludedUids (admin ຕັດອອກ — query ບໍ່ໄດ້, ກອງຫຼັງ query).
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.branchingQuestionOf = exports.SUBMIT_TARGET = exports.drawGroupKey = exports.OWN_GROUP = exports.isChoiceType = exports.DEFAULT_RATING_MAX = exports.LONG_TEXT_MAX = exports.SHORT_TEXT_MAX = exports.TIMER_PARTIAL_WINDOW_MS = exports.TIMER_GRACE_MS = exports.MAX_TIME_LIMIT_MINUTES = void 0;
+exports.branchingQuestionOf = exports.SUBMIT_TARGET = exports.drawGroupKey = exports.OWN_GROUP = exports.isChoiceType = exports.DEFAULT_RATING_MAX = exports.LONG_TEXT_MAX = exports.SHORT_TEXT_MAX = exports.TIMER_PARTIAL_WINDOW_MS = exports.TIMER_GRACE_MS = exports.MAX_TIME_LIMIT_MINUTES = exports.VOTE_REASON_MAX = void 0;
+exports.toVoteAnswer = toVoteAnswer;
 exports.effectiveFormStatus = effectiveFormStatus;
 exports.toTimeLimitMinutes = toTimeLimitMinutes;
 exports.attemptDeadline = attemptDeadline;
@@ -30,6 +31,18 @@ exports.visitedSections = visitedSections;
 exports.validateAnswers = validateAnswers;
 exports.salvageAnswers = salvageAnswers;
 const https_1 = require("firebase-functions/v2/https");
+exports.VOTE_REASON_MAX = 1000;
+// ຄຳຕອບໂຫວດເກົ່າ (ກ່ອນມີເຫດຜົນ) ເກັບເປັນ uid string — ອ່ານເປັນ VoteAnswer ທີ່ບໍ່ມີເຫດຜົນ
+function toVoteAnswer(value) {
+    if (typeof value === "string")
+        return value ? { uid: value, reason: "" } : null;
+    if (!value || typeof value !== "object" || Array.isArray(value))
+        return null;
+    const v = value;
+    if (typeof v.uid !== "string" || (v.reason != null && typeof v.reason !== "string"))
+        return null;
+    return { uid: v.uid, reason: typeof v.reason === "string" ? v.reason : "" };
+}
 const reached = (iso, now) => {
     if (!iso)
         return false;
@@ -255,8 +268,9 @@ function visitedSections(sections, answers) {
 }
 // ຄືນຄຳຕອບທີ່ສະອາດແລ້ວ (ຕັດ id ທີ່ບໍ່ມີໃນຟອມ ແລະ ຄຳຕອບຫວ່າງອອກ) ຫຼື throw invalid-argument.
 // partial: ໝົດເວລາຕອບ (ຈັບເວລາ) — ບໍ່ບັງຄັບຂໍ້ required ແຕ່ຍັງກວດຮູບແບບຄຳຕອບ
+// voterUid: ຜູ້ຕອບ — ໂຫວດພະນັກງານດີເດັນ ໂຫວດຕົນເອງບໍ່ໄດ້
 function validateAnswers(sections, raw, options = {}) {
-    var _a;
+    var _a, _b;
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
         throw new https_1.HttpsError("invalid-argument", "ຮູບແບບຄຳຕອບບໍ່ຖືກຕ້ອງ");
     }
@@ -300,10 +314,32 @@ function validateAnswers(sections, raw, options = {}) {
                     clean = picked;
                 break;
             }
+            case "employeeVote": {
+                if (value == null || value === "")
+                    break;
+                const vote = toVoteAnswer(value);
+                if (!vote)
+                    invalid(q, "ຮູບແບບຄຳຕອບບໍ່ຖືກຕ້ອງ");
+                const reason = vote.reason.trim();
+                // ບໍ່ໄດ້ເລືອກຜູ້ຖືກໂຫວດ = ບໍ່ໄດ້ຕອບ (ເຫດຜົນຢ່າງດຽວບໍ່ນັບ)
+                if (!vote.uid)
+                    break;
+                if (!((_a = q.candidates) !== null && _a !== void 0 ? _a : []).some((c) => c.uid === vote.uid))
+                    invalid(q, "ຜູ້ຖືກໂຫວດບໍ່ຖືກຕ້ອງ");
+                if (options.voterUid && vote.uid === options.voterUid)
+                    invalid(q, "ໂຫວດຕົນເອງບໍ່ໄດ້");
+                if (reason.length > exports.VOTE_REASON_MAX)
+                    invalid(q, `ເຫດຜົນຍາວເກີນ ${exports.VOTE_REASON_MAX} ຕົວອັກສອນ`);
+                // ຄຳຖາມບັງຄັບຕອບ → ຕ້ອງມີເຫດຜົນນຳ
+                if (q.required && !reason && !options.partial)
+                    invalid(q, "ກະລຸນາໃສ່ເຫດຜົນທີ່ເລືອກ");
+                clean = { uid: vote.uid, reason };
+                break;
+            }
             case "rating": {
                 if (value == null || value === "")
                     break;
-                const max = (_a = q.ratingMax) !== null && _a !== void 0 ? _a : exports.DEFAULT_RATING_MAX;
+                const max = (_b = q.ratingMax) !== null && _b !== void 0 ? _b : exports.DEFAULT_RATING_MAX;
                 if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > max) {
                     invalid(q, `ຄະແນນຕ້ອງຢູ່ລະຫວ່າງ 1–${max}`);
                 }
@@ -322,12 +358,12 @@ function validateAnswers(sections, raw, options = {}) {
 }
 // ຮ່າງຄຳຕອບທີ່ portal ຂຽນເອງ (drafts/{uid}) — ບໍ່ເຊື່ອຮູບແບບ: ກວດເທື່ອລະຂໍ້, ຂໍ້ທີ່ຜິດຮູບແບບຖືກຕັດອອກ
 // ແທນທີ່ຈະປະຕິເສດທັງຊຸດ (ຂໍ້ບັງຄັບທີ່ບໍ່ໄດ້ຕອບ ບໍ່ບັງຄັບ). ໃຊ້ຕອນ cron ສົ່ງແທນຄົນທີ່ໝົດເວລາ
-function salvageAnswers(sections, raw) {
+function salvageAnswers(sections, raw, voterUid) {
     const input = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
     const result = {};
     for (const q of questionsOf(sections)) {
         try {
-            Object.assign(result, validateAnswers([{ id: "_", title: "", questions: [q] }], { [q.id]: input[q.id] }, { partial: true }));
+            Object.assign(result, validateAnswers([{ id: "_", title: "", questions: [q] }], { [q.id]: input[q.id] }, { partial: true, voterUid }));
         }
         catch (_a) {
             // ຂໍ້ນີ້ຮູບແບບຜິດ — ຂ້າມ

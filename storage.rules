@@ -1,45 +1,79 @@
 rules_version = '2';
 
+// Keep BOTH repos' storage.rules identical (hrm-portal-ssmi + HRM-System-SSMI): a deploy
+// replaces the whole ruleset of the bucket hrm-ssmi.firebasestorage.app.
+//
+// 2026-11-26 security pass:
+//   - images/**, doc/**, profile-images/** were `read: if true` — ID cards, criminal records and
+//     employee documents could be downloaded (and listed) without signing in. Now: signed in.
+//     The apps show these files through getDownloadURL() links (?token=…), which keep working
+//     for everyone who has the link; only token-less access and listing need a login now.
+//   - images/events/** stays public: the portal news page links those files without a token.
+//   - writes: size limits everywhere; stock_products block (was only in the deployed ruleset).
+
 service firebase.storage {
   match /b/{bucket}/o {
 
-    // Profile images
-    match /profile-images/{allPaths=**} {
-      allow read: if true;
-      allow write: if request.auth != null;
+    function signedIn() {
+      return request.auth != null;
     }
 
-    // Employee images: idCards, photo3x4, criminalRecords, declarations, profiles
+    function maxMB(n) {
+      return request.resource == null || request.resource.size < n * 1024 * 1024;
+    }
+
+    function isImage() {
+      return request.resource == null || request.resource.contentType.matches('image/.*');
+    }
+
+    // Profile images
+    match /profile-images/{allPaths=**} {
+      allow read: if signedIn();
+      allow write: if signedIn() && maxMB(10) && isImage();
+    }
+
+    // Employee files: idCards, photo3x4, criminalRecords, declarations, profiles, docs, movements…
     match /images/{allPaths=**} {
+      allow read: if signedIn();
+      allow write: if signedIn() && maxMB(20);
+    }
+
+    // News / event pictures (linked without a download token)
+    match /images/events/{allPaths=**} {
       allow read: if true;
-      allow write: if request.auth != null;
     }
 
     // Documents
     match /doc/{allPaths=**} {
-      allow read: if true;
-      allow write: if request.auth != null;
+      allow read: if signedIn();
+      allow write: if signedIn() && maxMB(20);
     }
 
     // Leave request attachments
     match /leaves/{allPaths=**} {
-      allow read: if request.auth != null;
-      allow write: if request.auth != null;
+      allow read: if signedIn();
+      allow write: if signedIn() && maxMB(20);
     }
 
     // Work outside request attachments
     match /workOutside/{allPaths=**} {
-      allow read: if request.auth != null;
-      allow write: if request.auth != null;
+      allow read: if signedIn();
+      allow write: if signedIn() && maxMB(20);
     }
 
     // Attendance photos
     match /attendance/{allPaths=**} {
-      allow read: if request.auth != null;
-      allow write: if request.auth != null;
+      allow read: if signedIn();
+      allow write: if signedIn() && maxMB(10) && isImage();
     }
 
-    // Deny everything else
+    // Stock product photos (SSMI Stock → ເພີ່ມ/ແກ້ໄຂສິນຄ້າ)
+    match /stock_products/{branch}/{file} {
+      allow read: if signedIn();
+      allow write: if signedIn() && maxMB(2) && isImage();
+    }
+
+    // Deny everything else (stock-proofs/** is written by Cloud Functions only)
     match /{allPaths=**} {
       allow read, write: if false;
     }

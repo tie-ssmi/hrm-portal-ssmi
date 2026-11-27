@@ -15,6 +15,7 @@ import { fetchServerTime, getVientianeIsoDate } from '@/lib/server-time'
 import { fetchTodayLeaveStatus, type DayLeaveStatus } from '@/services/leaves'
 import { fetchActiveTripForUser } from '@/services/trip'
 import { fetchTodaySpecialPolicy } from '@/services/special-policy'
+import { fetchTodayOffsiteRequest } from '@/services/workOutside'
 import type { PolicyChoice } from '@/lib/special-policy'
 import { getDeviceInfo } from '@/lib/device'
 
@@ -213,6 +214,12 @@ export function useCheckIn() {
 
       queryClient.invalidateQueries({ queryKey: attendanceKeys.history(userUuid) })
     },
+    onError: (error, variables) => {
+      // server ປະຕິເສດເພາະ check-in ມື້ນີ້ແລ້ວ (ອີກແທັບ/ອຸປະກອນ) — ດຶງຂໍ້ມູນຈິງມາສະແດງ
+      if ((error as { code?: string }).code === 'functions/already-exists' && variables.user.uuid) {
+        queryClient.invalidateQueries({ queryKey: attendanceKeys.history(variables.user.uuid) })
+      }
+    },
   })
 }
 
@@ -327,5 +334,19 @@ export function useTodaySpecialPolicy(userUuid: string | null | undefined, isoDa
     queryFn: () => fetchTodaySpecialPolicy(userUuid!, isoDate),
     enabled: !!userUuid,
     staleTime: 1000 * 60 * 5,
+  })
+}
+
+export const offsiteRequestKeys = {
+  today: (userUuid: string, isoDate: string) => ['offsite-request', 'today', userUuid, isoDate] as const,
+}
+
+// Approved offsite request covering today that lists this user (null = none)
+export function useTodayOffsiteRequest(userUuid: string | null | undefined, isoDate: string) {
+  return useQuery({
+    queryKey: offsiteRequestKeys.today(userUuid || '', isoDate),
+    queryFn: () => fetchTodayOffsiteRequest(userUuid!, isoDate),
+    enabled: !!userUuid,
+    staleTime: 1000 * 60 * 2,
   })
 }

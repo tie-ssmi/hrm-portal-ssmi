@@ -58,7 +58,12 @@ import {
   useTodayLeaveStatus,
   useTodayTrip,
   useTodaySpecialPolicy,
+  useTodayOffsiteRequest,
 } from "@/lib/use-attendance-queries";
+import {
+  NO_OFFSITE_REQUEST_CODE,
+  NO_OFFSITE_REQUEST_MESSAGE,
+} from "@/lib/offsite-today";
 import { useOfficialHolidays } from "@/lib/use-official-holidays-query";
 import { useAttendanceTimes } from "@/lib/use-admin-settings-query";
 import { useTodayOTRequest } from "@/lib/use-attendance-ot-queries";
@@ -134,6 +139,7 @@ const SOUND_FILES = {
   checkOut: "/mp3/check_out.mp3",
   outOfOffice: "/mp3/out_of_office.mp3",
   noGps: "/mp3/can_not_get_GPS.mp3",
+  noOffsiteRequest: "/mp3/you_have_no_name.mp3",
 } as const;
 type SoundKey = keyof typeof SOUND_FILES;
 
@@ -709,6 +715,9 @@ export default function AttendancePage() {
   const { data: specialPolicy = null, isLoading: isLoadingPolicy } =
     useTodaySpecialPolicy(user?.uuid, todayIso);
   const { data: attendanceTimes = DEFAULT_ATTENDANCE_TIMES } = useAttendanceTimes();
+  // ອອກວຽກນອກ: ຕ້ອງມີຄຳຂໍ workOutside ທີ່ອະນຸມັດຄົບ ແລະ ມີຊື່ເຮົາ ສຳລັບມື້ນີ້
+  const { data: todayOffsiteRequest = null, isLoading: isLoadingOffsiteRequest } =
+    useTodayOffsiteRequest(user?.uuid, todayIso);
   const checkInMutation = useCheckIn();
   const checkOutMutation = useCheckOut();
   // Approved OT request covering today that lists this user as a teammate
@@ -933,10 +942,28 @@ export default function AttendancePage() {
         return;
       }
 
+      // check-out ຂອງມື້ທີ່ check-in ແບບອອກວຽກນອກ ກໍຕ້ອງມີຄຳຂໍເຊັ່ນກັນ (server ກວດຄືກັນ)
+      const needsOffsiteRequest =
+        isOffsite || (type === "checkOut" && todayAttendance?.isOffsite === true);
+      if (needsOffsiteRequest) {
+        if (isLoadingOffsiteRequest) {
+          toast.error("ກຳລັງກວດສອບຂໍ້ມູນ. ກະລຸນາລໍຖ້າ ແລ້ວລອງໃໝ່.");
+          return;
+        }
+        if (!todayOffsiteRequest) {
+          unlockSounds(["noOffsiteRequest"]);
+          toast.error(NO_OFFSITE_REQUEST_MESSAGE);
+          playSound("noOffsiteRequest");
+          return;
+        }
+      }
+
       submittingRef.current = type;
       setSubmittingType(type);
       unlockSounds(
-        isOffsite ? [type] : [type, "outOfOffice", "noGps"],
+        isOffsite
+          ? [type, "noOffsiteRequest"]
+          : [type, "outOfOffice", "noGps", "noOffsiteRequest"],
       );
 
       const mutation =
@@ -990,6 +1017,9 @@ export default function AttendancePage() {
           // ໂມງ server ຢູ່ໃນຊ່ວງເລືອກ ແຕ່ໂມງເຄື່ອງບໍ່ — ເປີດ popup ໃຫ້ເລືອກ ແລ້ວສົ່ງໃໝ່
           msg = "ກະລຸນາເລືອກວິທີໃຊ້ນະໂຍບາຍພິເສດມື້ນີ້";
           setShowPolicyChoice(true);
+        } else if (detailsCode === NO_OFFSITE_REQUEST_CODE) {
+          msg = NO_OFFSITE_REQUEST_MESSAGE;
+          playSound("noOffsiteRequest");
         } else if (code === "functions/internal"|| code === "functions/unknown") {
           msg = "ເກີດຂໍ້ຜິດພາດ. ກະລຸນາລອງໃໝ່.";
         } else if (code === "functions/unavailable") {
@@ -1026,6 +1056,9 @@ export default function AttendancePage() {
     [
       user,
       isOffsite,
+      todayAttendance?.isOffsite,
+      todayOffsiteRequest,
+      isLoadingOffsiteRequest,
       isBlockedDay,
       isLoadingLeaveStatus,
       isLoadingHolidays,
@@ -1241,6 +1274,8 @@ export default function AttendancePage() {
                 isLoadingPolicy ||
                 submittingType !== null ||
                 checkInMutation.isPending ||
+                // ກ່ອນ history ໂຫຼດແລ້ວ todayAttendance = null — ຢ່າໃຫ້ກົດ Check-In ຊ້ຳ
+                isLoadingHistory ||
                 !!todayAttendance?.checkIn ||
                 (!isOffsite && !isWithinOffice)
               }

@@ -30,9 +30,10 @@ interface Props {
   onOpenChange: (open: boolean) => void
   onSuccess: () => void
   initialData?: OffsiteRequestDoc
+  editAs?: 'owner' | 'approver'
 }
 
-export function CreateRequestDialog({ open, onOpenChange, onSuccess, initialData }: Props) {
+export function CreateRequestDialog({ open, onOpenChange, onSuccess, initialData, editAs }: Props) {
   const [confirmClose, setConfirmClose] = useState(false)
   const [isDirty, setIsDirty] = useState(false)
 
@@ -73,6 +74,7 @@ export function CreateRequestDialog({ open, onOpenChange, onSuccess, initialData
             onSuccess={handleSuccess}
             onDirtyChange={setIsDirty}
             initialData={initialData}
+            editAs={editAs}
           />
         </DialogContent>
       </Dialog>

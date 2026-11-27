@@ -112,7 +112,10 @@ import type {
 } from "@/types/workOutside";
 
 // ** services
-import { hasNoOffsiteDecisionYet } from "@/services/offsite-approval";
+import {
+  canApproverEditOffsite,
+  hasNoOffsiteDecisionYet,
+} from "@/services/offsite-approval";
 import {
   fetchActiveLegalBasis,
   legalBasisToReference,
@@ -144,7 +147,7 @@ const ACTIVITIES: {
     formType: "overtime",
     Icon: Clock,
     nameEn: "Overtime",
-    desc: "ເຮັດວຽກໃນວັນພັກ ພ້ອມເວລາ ແລະ ຈຳນວນຊົ່ວໂມງ",
+    desc: "ເຮັດວຽກໃນວັນພັກການ ແລະ ນອກໂມງການ",
   },
   {
     formType: "training",
@@ -199,6 +202,10 @@ interface Props {
   onSuccess?: () => void;
   onDirtyChange?: (dirty: boolean) => void;
   initialData?: OffsiteRequestDoc;
+  // 'approver': the department head who approved is editing (see
+  // canApproverEditOffsite). The requester, participants' owner and the
+  // approval decisions stay as they are on the doc.
+  editAs?: "owner" | "approver";
 }
 
 // ─── Small helpers ────────────────────────────────────────────────────────────
@@ -367,9 +374,11 @@ export default function OffsiteRequestForm({
   onSuccess,
   onDirtyChange,
   initialData,
+  editAs = "owner",
 }: Props) {
   const { user } = useAuth();
   const isEditMode = !!initialData;
+  const isApproverEdit = isEditMode && editAs === "approver";
 
   // ── step ──
   const [step, setStep] = useState(1);
@@ -698,7 +707,7 @@ export default function OffsiteRequestForm({
       e.costItems = "ກະລຸນາໃສ່ຈຳນວນເງິນໃຫ້ທຸກລາຍການ";
     if (rules.estimatedCost === "required") {
       const cost = isShown(rules.costItems) ? trainingCost.estimatedCost : Number(v.estimatedCost);
-      if (!(cost != null && cost > 0)) e.estimatedCost = "ກະລຸນາໃສ່ຄ່າໃຊ້ຈ່າຍລວມ";
+      if (!(cost != null && cost >= 0)) e.estimatedCost = "ກະລຸນາໃສ່ຄ່າໃຊ້ຈ່າຍລວມ";
     }
     if (rules.schedule === "required" && scheduleDetails.length === 0)
       e.schedule = "ກະລຸນາເພີ່ມຕາຕະລາງກຳນົດການຢ່າງໜ້ອຍ 1 ມື້";
@@ -965,13 +974,17 @@ export default function OffsiteRequestForm({
       if (isEditMode && initialData) {
         const fresh = await getDoc(doc(db, "workOutside", initialData.id));
         const freshData = fresh.data() as
-          | { status?: string; approvals?: ({ decision?: string } | null)[] }
+          | {
+              status?: string;
+              approvals?: ({ role?: string; decision?: string; reviewedByUid?: string } | null)[];
+            }
           | undefined;
-        if (
-          !freshData ||
-          freshData.status !== "pending" ||
-          !hasNoOffsiteDecisionYet(freshData.approvals)
-        ) {
+        const editable = isApproverEdit
+          ? !!freshData && canApproverEditOffsite(freshData, user.uid ?? "")
+          : !!freshData &&
+            freshData.status === "pending" &&
+            hasNoOffsiteDecisionYet(freshData.approvals);
+        if (!editable) {
           toast.error("ຄຳຂໍນີ້ຖືກດຳເນີນການອະນຸມັດແລ້ວ ບໍ່ສາມາດແກ້ໄຂໄດ້");
           return;
         }
@@ -1018,15 +1031,21 @@ export default function OffsiteRequestForm({
         );
       }
 
+      // An approver's edit keeps the original requester — the doc still
+      // belongs to them, not to whoever saved it.
+      const requesterUid =
+        isApproverEdit && initialData
+          ? initialData.requester?.uid || initialData.createdByUid
+          : user.uid;
       const participantIds = [
-        ...new Set([user.uid, ...teammates.map((t) => t.uid)]),
+        ...new Set([requesterUid, ...teammates.map((t) => t.uid)]),
       ];
 
       // Content comes only from fields the chosen type shows (contentFields).
       // An old-code doc keeps its code and stored name and gets no formType,
       // so it still reads exactly as before.
       const payload = {
-        requester: {
+        requester: isApproverEdit && initialData ? initialData.requester : {
           uid: user.uid,
           fullNameEn,
           fullNameLo,
@@ -1039,8 +1058,14 @@ export default function OffsiteRequestForm({
         ...(isLegacy ? {} : { formType: formType! }),
         activityType: { code: activityCode!, name: activity.name },
         subject,
-        departmentUid: requesterDept.uuid || "",
-        requesterWorkLocationUid: requesterLoc.uuid || "",
+        departmentUid:
+          isApproverEdit && initialData
+            ? initialData.departmentUid
+            : requesterDept.uuid || "",
+        requesterWorkLocationUid:
+          isApproverEdit && initialData
+            ? initialData.requesterWorkLocationUid
+            : requesterLoc.uuid || "",
         startDate,
         endDate: requestEndDate,
         durationDays,
@@ -1073,10 +1098,14 @@ export default function OffsiteRequestForm({
           ...(chainChanged
             ? {
                 requiredApprovers: nextApprovers,
-                approvals: nextApprovers.map((role) => ({
-                  role,
-                  decision: "pending",
-                })),
+                // An approver's edit happens after their own decision, so
+                // keep the decision of any role the new chain still has.
+                approvals: nextApprovers.map((role) => {
+                  const kept = isApproverEdit
+                    ? initialData.approvals?.find((a) => a?.role === role)
+                    : undefined;
+                  return kept ?? { role, decision: "pending" };
+                }),
               }
             : {}),
         });
@@ -1857,7 +1886,7 @@ export default function OffsiteRequestForm({
                   min={0}
                   value={typeValues.estimatedCost}
                   onChange={(e) => setTypeField("estimatedCost", e.target.value)}
-                  placeholder="0"
+                  placeholder="xxxx,xxx,xxx"
                 />
                 {isShown(rules.costItems) && (
                   <p className="text-muted-foreground text-xs">

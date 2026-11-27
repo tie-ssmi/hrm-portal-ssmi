@@ -8,6 +8,7 @@ import { MobileNav } from '@/components/dashboard/mobile-nav'
 import { DashboardNav } from '@/components/dashboard/nav'
 import { TanstackQueryProvider } from '@/components/query-provider-tanstack'
 import { NotificationProvider } from '@/components/NotificationProvider'
+import { useAppBadge } from '@/hooks/use-app-badge'
 import { useAuth } from '@/lib/auth-context'
 import { HRMProvider } from '@/lib/hrm-context'
 import { NavigationProgressProvider, useNavProgress } from '@/lib/navigation-context'
@@ -37,6 +38,7 @@ function NavProgressBar() {
 function ShellContent({ children }: { children: React.ReactNode }) {
   const router = useRouter()
   const { isAuthenticated, isLoading } = useAuth()
+  useAppBadge()
 
   useEffect(() => {
     if (!isLoading && !isAuthenticated) {

@@ -96,9 +96,20 @@ self.addEventListener('push', (event) => {
         }
       };
 
-      event.waitUntil(
-        self.registration.showNotification(data.title || 'ແຈ້ງເຕືອນຈາກລະບົບ', options)
-      );
+      // ເລກເທິງໄອຄອນແອັບ — server ນັບໃຫ້ຕໍ່ຄົນ (payloadWithBadge ໃນ functions/src/index.ts).
+      // ບໍ່ມີ badgeCount (ເຊັ່ນ ເຕືອນ check-in) → ບໍ່ແຕະເລກເກົ່າ
+      const tasks = [
+        self.registration.showNotification(data.title || 'ແຈ້ງເຕືອນຈາກລະບົບ', options),
+      ];
+      if (typeof data.badgeCount === 'number' && self.navigator.setAppBadge) {
+        tasks.push(
+          (data.badgeCount > 0
+            ? self.navigator.setAppBadge(data.badgeCount)
+            : self.navigator.clearAppBadge()
+          ).catch(() => {})
+        );
+      }
+      event.waitUntil(Promise.all(tasks));
     } catch (error) {
       console.error('Error handling push event:', error);
     }

@@ -21,6 +21,27 @@ export function hasNoOffsiteDecisionYet(
   return (approvals ?? []).every((a) => !a || a.decision === 'pending')
 }
 
+// The department head who approved may still edit the request while it is
+// pending and neither hr nor manager has decided. Identified by
+// reviewedByUid, so approvals recorded before that field existed never match.
+export function canApproverEditOffsite(
+  record: {
+    status?: string
+    approvals?: ReadonlyArray<{ role?: string; decision?: string; reviewedByUid?: string } | null>
+  },
+  uid: string,
+): boolean {
+  if (!uid || record.status !== 'pending') return false
+  const approvals = (record.approvals ?? []).filter(
+    (a): a is { role?: string; decision?: string; reviewedByUid?: string } => !!a,
+  )
+  const head = approvals.find((a) => a.role === 'departmentHead')
+  if (!head || head.decision !== 'approved' || head.reviewedByUid !== uid) return false
+  return approvals
+    .filter((a) => a.role !== 'departmentHead')
+    .every((a) => a.decision === 'pending')
+}
+
 // Overall status from the approval slots. Null entries (admin padding) are
 // ignored rather than counted as "not approved".
 export function resolveOffsiteStatus(

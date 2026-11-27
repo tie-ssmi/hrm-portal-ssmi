@@ -12,7 +12,23 @@ function fns() {
   return _fns
 }
 
-export type FormQuestionType = 'shortText' | 'longText' | 'radio' | 'checkbox' | 'dropdown' | 'rating'
+export type FormQuestionType =
+  | 'shortText'
+  | 'longText'
+  | 'radio'
+  | 'checkbox'
+  | 'dropdown'
+  | 'rating'
+  | 'employeeVote'
+
+// ໂຫວດພະນັກງານດີເດັນ — snapshot ລາຍຊື່ຈາກ admin (ກົງກັບ VoteCandidate ໃນ functions/src/forms.ts)
+export type VoteCandidate = {
+  uid: string
+  name: string
+  department: string
+  jobTitle: string
+  photo?: string
+}
 
 // goTo: ຕອບຕົວເລືອກນີ້ → ໄປ section ໃດ (ເມື່ອ question.branching)
 export type FormOption = { id: string; label: string; goTo?: string }
@@ -27,6 +43,8 @@ export type FormQuestion = {
   ratingMax?: number
   // ໄປ section ຕາມຄຳຕອບ (ເລືອກຕອບ/Dropdown)
   branching?: boolean
+  // employeeVote ເທົ່ານັ້ນ
+  candidates?: VoteCandidate[]
 }
 
 export type FormSection = {
@@ -38,7 +56,20 @@ export type FormSection = {
   next?: string
 }
 
-export type FormAnswer = string | string[] | number
+// ໂຫວດພະນັກງານດີເດັນ — uid ຜູ້ຖືກໂຫວດ + ເຫດຜົນ (ກົງກັບ VoteAnswer ໃນ functions/src/forms.ts)
+export type VoteAnswer = { uid: string; reason: string }
+export type FormAnswer = string | string[] | number | VoteAnswer
+
+export const VOTE_REASON_MAX = 1000
+
+// ຄຳຕອບໂຫວດເກົ່າ (uid string) → VoteAnswer ທີ່ບໍ່ມີເຫດຜົນ
+export function toVoteAnswer(value: unknown): VoteAnswer | null {
+  if (typeof value === 'string') return value ? { uid: value, reason: '' } : null
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+  const v = value as Record<string, unknown>
+  if (typeof v.uid !== 'string') return null
+  return { uid: v.uid, reason: typeof v.reason === 'string' ? v.reason : '' }
+}
 export type FormAnswers = Record<string, FormAnswer>
 
 // Quiz — ສິ່ງທີ່ພະນັກງານເຫັນຫຼັງສົ່ງ (admin ຕັ້ງຕໍ່ຟອມ)
@@ -171,6 +202,11 @@ export function missingRequired(sections: FormSection[], answers: FormAnswers): 
     if (!q.required) return false
     const value = answers[q.id]
     if (value === undefined || value === '') return true
+    // ໂຫວດ: ຕ້ອງເລືອກຜູ້ຖືກໂຫວດ ແລະ ໃສ່ເຫດຜົນ
+    if (q.type === 'employeeVote') {
+      const vote = toVoteAnswer(value)
+      return !vote?.uid || !vote.reason.trim()
+    }
     if (typeof value === 'string') return !value.trim()
     if (Array.isArray(value)) return value.length === 0
     return false

@@ -13,6 +13,7 @@ import {
   ClipboardList,
   Wrench,
   BookMarked,
+  ShieldCheck,
 } from "lucide-react";
 
 // ** shared components
@@ -22,6 +23,7 @@ import { Separator } from "@/components/ui/separator";
 import { StatusBadge } from "@/components/offsite/StatusBadge";
 import { ActivityTypeBadge } from "@/components/offsite/ActivityTypeBadge";
 import { OffsiteTypeDetails } from "@/components/offsite/OffsiteTypeDetails";
+import { ApprovalStep } from "@/components/offsite/ApprovalStep";
 
 // ** third party
 import { useQuery } from "@tanstack/react-query";
@@ -232,6 +234,30 @@ export default function OffsiteRequestDetailPage() {
                     {t.position}
                   </span>
                 </div>
+              ))}
+            </div>
+          </div>
+        </>
+      )}
+
+      {record.approvals?.length > 0 && (
+        <>
+          <Separator />
+          <div>
+            <div className="mb-3 flex items-center gap-1.5">
+              <ShieldCheck className="text-muted-foreground h-3.5 w-3.5" />
+              <span className="text-muted-foreground text-xs font-medium">
+                ຂັ້ນຕອນການອະນຸມັດ
+              </span>
+            </div>
+            <div>
+              {record.approvals.map((ap, i) => (
+                <ApprovalStep
+                  key={`${ap.role}-${i}`}
+                  approval={ap}
+                  index={i}
+                  total={record.approvals.length}
+                />
               ))}
             </div>
           </div>

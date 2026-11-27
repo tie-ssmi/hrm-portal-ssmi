@@ -32,6 +32,9 @@ var __importStar = (this && this.__importStar) || (function () {
         return result;
     };
 })();
+var __exportStar = (this && this.__exportStar) || function(m, exports) {
+    for (var p in m) if (p !== "default" && !Object.prototype.hasOwnProperty.call(exports, p)) __createBinding(exports, m, p);
+};
 var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
@@ -44,6 +47,7 @@ const firestore_1 = require("firebase-functions/v2/firestore");
 const web_push_1 = __importDefault(require("web-push"));
 const resend_1 = require("./email/resend");
 const attendance_auth_1 = require("./attendance-auth");
+const offsite_today_1 = require("./offsite-today");
 const attendance_ot_1 = require("./attendance-ot");
 const special_policy_1 = require("./special-policy");
 const forms_1 = require("./forms");
@@ -509,6 +513,7 @@ exports.checkAttendanceAt814 = (0, scheduler_1.onSchedule)({ schedule: "14 8 * *
 // (real server push — ໄດ້ຮັບເຖິງແມ່ນປິດແອັບ, ຕ່າງຈາກ client-side Notification
 // ໃນ NotificationProvider.tsx ທີ່ໄດ້ຮັບສະເພາະຕອນເປີດແທັບຄ້າງໄວ້)
 // =========================================================================
+// payload: string ດຽວກັນທຸກຄົນ, ຫຼື function ສ້າງ payload ຕໍ່ຄົນ (ເຊັ່ນ ມີ badgeCount ຂອງແຕ່ລະຄົນ)
 async function sendPushToEmployeeDocs(employeeDocs, payload, tag) {
     const db = admin.firestore();
     let notified = 0;
@@ -522,12 +527,116 @@ async function sendPushToEmployeeDocs(employeeDocs, payload, tag) {
                 .get();
             if (devicesSnap.empty)
                 return false;
-            const deviceResults = await Promise.all(devicesSnap.docs.map((deviceDoc) => sendToDevice(db, empDoc.id, deviceDoc, payload, tag)));
+            const body = typeof payload === "string" ? payload : await payload(empDoc);
+            const deviceResults = await Promise.all(devicesSnap.docs.map((deviceDoc) => sendToDevice(db, empDoc.id, deviceDoc, body, tag)));
             return deviceResults.some(Boolean);
         }));
         notified += results.filter(Boolean).length;
     }
     return notified;
+}
+const refId = (v) => typeof v === "string" ? v : (v === null || v === void 0 ? void 0 : v.uuid) || (v === null || v === void 0 ? void 0 : v.uid) || (v === null || v === void 0 ? void 0 : v.id) || undefined;
+function isPendingAtDepartmentHead(data) {
+    return (Array.isArray(data.approvals) &&
+        data.approvals.some((a) => (a === null || a === void 0 ? void 0 : a.role) === "departmentHead" && (a === null || a === void 0 ? void 0 : a.decision) === "pending"));
+}
+async function countPendingApprovals(db, uid, emp, ctx) {
+    var _a, _b, _c;
+    const workLocationId = refId(emp.workLocation);
+    const departmentId = refId(emp.department);
+    if (!workLocationId || !departmentId)
+        return 0;
+    // ສິດອ່ານແບບດຽວກັບ resolveEmployeesWithRoleFlag: userRoles/{uid}.roleId → roles/{id}.role
+    const userRole = await db.collection("userRoles").doc(uid).get();
+    const roleId = (_a = userRole.data()) === null || _a === void 0 ? void 0 : _a.roleId;
+    if (!roleId)
+        return 0;
+    (_b = ctx.rolesById) !== null && _b !== void 0 ? _b : (ctx.rolesById = db
+        .collection("roles")
+        .get()
+        .then((s) => new Map(s.docs.map((d) => { var _a, _b; return [d.id, ((_b = (_a = d.data()) === null || _a === void 0 ? void 0 : _a.role) !== null && _b !== void 0 ? _b : {})]; }))));
+    const perms = (_c = (await ctx.rolesById).get(roleId)) !== null && _c !== void 0 ? _c : {};
+    const canBranch = perms.approveBranch === true;
+    if (!canBranch && perms.approveDepartment !== true)
+        return 0;
+    const leavesQ = canBranch
+        ? db.collection("leaves")
+            .where("status", "==", "pending")
+            .where("workLocationUid", "==", workLocationId)
+        : db.collection("leaves")
+            .where("status", "==", "pending")
+            .where("workLocationUid", "==", workLocationId)
+            .where("departmentUid", "==", departmentId);
+    const workQ = canBranch
+        ? db.collection("workOutside")
+            .where("status", "==", "pending")
+            .where("requester.workLocation.uuid", "==", workLocationId)
+        : db.collection("workOutside")
+            .where("status", "==", "pending")
+            .where("departmentUid", "==", departmentId);
+    const [leaves, works] = await Promise.all([leavesQ.get(), workQ.get()]);
+    const leaveCount = leaves.docs.filter((d) => {
+        const data = d.data();
+        return data.leaveUserUuid !== uid && isPendingAtDepartmentHead(data);
+    }).length;
+    const workCount = works.docs.filter((d) => {
+        var _a, _b, _c, _d, _e, _f;
+        const data = d.data();
+        const loc = data.requesterWorkLocationUid ||
+            ((_b = (_a = data.requester) === null || _a === void 0 ? void 0 : _a.workLocation) === null || _b === void 0 ? void 0 : _b.uid) ||
+            ((_d = (_c = data.requester) === null || _c === void 0 ? void 0 : _c.workLocation) === null || _d === void 0 ? void 0 : _d.uuid) ||
+            ((_f = (_e = data.requester) === null || _e === void 0 ? void 0 : _e.workLocation) === null || _f === void 0 ? void 0 : _f.id);
+        return loc === workLocationId && data.createdByUid !== uid && isPendingAtDepartmentHead(data);
+    }).length;
+    return leaveCount + workCount;
+}
+async function countOpenUnansweredForms(db, uid, emp, ctx) {
+    var _a, _b, _c;
+    // ອ່ານຟອມຄັ້ງດຽວຕໍ່ການສົ່ງ push (ໃຊ້ຮ່ວມທຸກຜູ້ຮັບ). status ທີ່ເກັບອາດຊ້າກວ່າ schedule
+    // ສູງສຸດ 5 ນາທີ (syncFormSchedules) → ອ່ານ scheduled ນຳ ແລ້ວໃຊ້ formState ຕັດສິນ
+    (_a = ctx.openForms) !== null && _a !== void 0 ? _a : (ctx.openForms = db
+        .collection("forms")
+        .where("status", "in", ["open", "scheduled"])
+        .get()
+        .then((s) => s.docs.filter((d) => formState(d.data()) === "open")));
+    const audienceEmp = {
+        uid,
+        workLocationUuid: ((_b = emp.workLocation) === null || _b === void 0 ? void 0 : _b.uuid) || undefined,
+        departmentUuid: ((_c = emp.department) === null || _c === void 0 ? void 0 : _c.uuid) || undefined,
+        employmentStatus: emp.employmentStatus || undefined,
+    };
+    const mine = (await ctx.openForms).filter((d) => {
+        const form = d.data();
+        return (0, forms_1.isInAudience)(form.audienceKeys, audienceEmp, form.audienceExcludedUids);
+    });
+    if (mine.length === 0)
+        return 0;
+    const responses = await db.getAll(...mine.map((d) => d.ref.collection("responses").doc(uid)));
+    return responses.filter((r) => { var _a; return !((_a = r.data()) === null || _a === void 0 ? void 0 : _a.submittedAt); }).length;
+}
+async function computeBadgeCount(db, empDoc, ctx) {
+    var _a;
+    const emp = (_a = empDoc.data()) !== null && _a !== void 0 ? _a : {};
+    const [approvals, forms] = await Promise.all([
+        countPendingApprovals(db, empDoc.id, emp, ctx),
+        countOpenUnansweredForms(db, empDoc.id, emp, ctx),
+    ]);
+    return approvals + forms;
+}
+// payload ຕໍ່ຄົນ ທີ່ມີ badgeCount. ນັບບໍ່ໄດ້ → ສົ່ງໂດຍບໍ່ມີ badgeCount (sw.js ບໍ່ແຕະເລກເກົ່າ)
+function payloadWithBadge(base, tag) {
+    const db = admin.firestore();
+    const ctx = {};
+    return async (empDoc) => {
+        try {
+            const badgeCount = await computeBadgeCount(db, empDoc, ctx);
+            return JSON.stringify(Object.assign(Object.assign({}, base), { badgeCount }));
+        }
+        catch (err) {
+            console.warn(`[${tag}]: badge count failed for ${empDoc.id}`, err);
+            return JSON.stringify(base);
+        }
+    };
 }
 // Role resolution used to live here as resolveApproversForFlag. It now sits
 // in ./email/leave-recipient-resolver so the push path and the email path
@@ -604,13 +713,13 @@ exports.notifyNewLeaveRequest = (0, firestore_1.onDocumentCreated)({ document: "
     const approverDocs = await (0, leave_recipient_resolver_1.resolveLeaveDepartmentHeadDocs)(db, leave);
     if (approverDocs.length === 0)
         return;
-    const payload = JSON.stringify({
+    const payload = payloadWithBadge({
         title: "🔔 ມີໃບລາພັກໃໝ່!",
         body: `ພະນັກງານ: ${leave.leaveUserName || "ບໍ່ມີຊື່"} ສົ່ງຄຳຂໍລາພັກ`,
         icon: "/apple-icon.png",
         badge: "/SSMI.svg",
         url: "/dashboard/approv",
-    });
+    }, "leave-new");
     const notified = await sendPushToEmployeeDocs(approverDocs, payload, "leave-new");
     console.log(`[leave-new]: notified ${notified}/${approverDocs.length} approvers for ${event.params.leaveId}`);
     // Touchpoint 1 — email the departmentHead approvers. Runs after the push
@@ -751,13 +860,13 @@ exports.notifyNewOffsiteRequest = (0, firestore_1.onDocumentCreated)({ document:
     }
     if (approverDocs.length === 0)
         return;
-    const payload = JSON.stringify({
+    const payload = payloadWithBadge({
         title: "🚗 ມີຄຳຂໍອອກນອກສະຖານທີ່ໃໝ່!",
         body: `ພະນັກງານ: ${work.createdBy || "ບໍ່ມີຊື່"} — ${work.subject || "ບໍ່ລະບຸ"}`,
         icon: "/apple-icon.png",
         badge: "/SSMI.svg",
         url: "/dashboard/approv?tab=offsite",
-    });
+    }, "offsite-new");
     const notified = await sendPushToEmployeeDocs(approverDocs, payload, "offsite-new");
     console.log(`[offsite-new]: notified ${notified}/${approverDocs.length} approvers for ${event.params.requestId}`);
     // Email the same departmentHead approvers. Runs after the push and never
@@ -1104,6 +1213,23 @@ collectionName = "attendance") {
         throw new https_1.HttpsError("failed-precondition", errorMessage);
     }
 }
+const ALREADY_CHECKED_IN_MESSAGE = "ທ່ານ Check-In ມື້ນີ້ແລ້ວ";
+// ອອກວຽກນອກ check-in/out ໄດ້ສະເພາະຄົນທີ່ມີຊື່ໃນຄຳຂໍ workOutside ທີ່ອະນຸມັດຄົບແລ້ວ
+// ແລະ ກວມມື້ນີ້ (ຍົກເວັ້ນ overtime ເຊິ່ງມີ attendanceOT ຂອງມັນເອງ)
+async function assertHasTodayOffsiteRequest(uid, isoDate) {
+    const col = admin.firestore().collection("workOutside");
+    const [byIds, byUids, byCreator] = await Promise.all([
+        col.where("participantIds", "array-contains", uid).get(),
+        col.where("participantUids", "array-contains", uid).get(),
+        col.where("createdByUid", "==", uid).get(),
+    ]);
+    const requests = [...byIds.docs, ...byUids.docs, ...byCreator.docs].map((d) => d.data());
+    if (!(0, offsite_today_1.pickTodayOffsiteRequest)(requests, uid, isoDate)) {
+        throw new https_1.HttpsError("failed-precondition", offsite_today_1.NO_OFFSITE_REQUEST_MESSAGE, {
+            code: offsite_today_1.NO_OFFSITE_REQUEST_CODE,
+        });
+    }
+}
 exports.recordCheckIn = (0, https_1.onCall)(
 // NOT enforced yet — see logAppCheckShadow. Flip to `enforceAppCheck: true` once
 // Cloud Logging shows consistent coverage (client scaffold: lib/firebase.ts).
@@ -1120,6 +1246,19 @@ exports.recordCheckIn = (0, https_1.onCall)(
     // ເວລາຈາກ server — client ບໍ່ສາມາດປ່ຽນເວລາ check-in ຫຼື status ໄດ້
     const { date, isoDate, checkTime } = getVientianeParts();
     const [hourStr, minuteStr] = checkTime.split(":");
+    // Check-in ໄດ້ຄັ້ງດຽວຕໍ່ມື້ — ການເອີ້ນຊ້ຳ (ກົດຊ້ຳ, ອີກແທັບ/ອຸປະກອນ, ກົດຕອນ history
+    // ຍັງໂຫຼດບໍ່ແລ້ວ) ເຄີຍຂຽນທັບ checkInTime/status ເດີມ (08:15 → 08:16, ຫຼື → not_check_in)
+    const attendanceId = `${data.userUuid}_${date}`;
+    const attendanceRef = admin
+        .firestore()
+        .collection("attendance")
+        .doc(attendanceId);
+    if ((_a = (await attendanceRef.get()).data()) === null || _a === void 0 ? void 0 : _a.checkInTime) {
+        throw new https_1.HttpsError("already-exists", ALREADY_CHECKED_IN_MESSAGE);
+    }
+    if (data.isOffsite) {
+        await assertHasTodayOffsiteRequest(data.userUuid, isoDate);
+    }
     // ກວດ leave — ຖ້າລາພັກທັງໝົດ ໃຫ້ block; ຖ້າລາພັກເຄິ່ງເຊົ້າ ໃຊ້ threshold ຊ້ານານຂຶ້ນ
     const dayLeaveStatus = await getDayLeaveStatus(data.userUuid, isoDate);
     if (dayLeaveStatus === "blocked") {
@@ -1160,7 +1299,7 @@ exports.recordCheckIn = (0, https_1.onCall)(
             .limit(1)
             .get();
         if (!empSnap.empty) {
-            const workLocationUid = (_b = (_a = empSnap.docs[0].data()) === null || _a === void 0 ? void 0 : _a.workLocation) === null || _b === void 0 ? void 0 : _b.uid;
+            const workLocationUid = (_c = (_b = empSnap.docs[0].data()) === null || _b === void 0 ? void 0 : _b.workLocation) === null || _c === void 0 ? void 0 : _c.uid;
             if (workLocationUid) {
                 const locDoc = await admin
                     .firestore()
@@ -1178,36 +1317,38 @@ exports.recordCheckIn = (0, https_1.onCall)(
         }
     }
     const checkInForwardedFor = request.rawRequest.headers["x-forwarded-for"];
-    const checkInIp = (_e = (_d = (_c = (Array.isArray(checkInForwardedFor)
+    const checkInIp = (_f = (_e = (_d = (Array.isArray(checkInForwardedFor)
         ? checkInForwardedFor[0]
-        : checkInForwardedFor)) === null || _c === void 0 ? void 0 : _c.split(",")[0]) === null || _d === void 0 ? void 0 : _d.trim()) !== null && _e !== void 0 ? _e : request.rawRequest.ip;
+        : checkInForwardedFor)) === null || _d === void 0 ? void 0 : _d.split(",")[0]) === null || _e === void 0 ? void 0 : _e.trim()) !== null && _f !== void 0 ? _f : request.rawRequest.ip;
     const priorLocationPoint = data.location
         ? await getPriorLocationPoint(data.userUuid, isoDate)
         : null;
     const locationFlags = computeLocationFlags(data.location, data.accuracy, data.isOffsite, timestampFromParts(isoDate, checkTime), priorLocationPoint);
-    const attendanceId = `${data.userUuid}_${date}`;
-    await admin
-        .firestore()
-        .collection("attendance")
-        .doc(attendanceId)
-        .set(Object.assign(Object.assign(Object.assign(Object.assign(Object.assign(Object.assign(Object.assign(Object.assign(Object.assign(Object.assign(Object.assign(Object.assign(Object.assign(Object.assign(Object.assign(Object.assign(Object.assign(Object.assign(Object.assign(Object.assign({ _id: attendanceId, uid: data.userUuid, userUuid: data.userUuid, date, dateKey: isoDate, checkInTime: checkTime, status }, (dayLeaveStatus === "morning_leave"
-        ? { morningLeaveDay: true }
-        : {})), policyAttendanceFields(specialPolicy, policyChoice)), (data.location
-        ? {
-            checkInLocation: {
-                lat: data.location.lat,
-                lng: data.location.lng,
-            },
+    // ກວດຊ້ຳໃນ transaction — ສອງ request ທີ່ຜ່ານການກວດຂ້າງເທິງພ້ອມກັນ ຈະມີອັນດຽວທີ່ຂຽນໄດ້
+    await admin.firestore().runTransaction(async (tx) => {
+        var _a, _b;
+        if ((_a = (await tx.get(attendanceRef)).data()) === null || _a === void 0 ? void 0 : _a.checkInTime) {
+            throw new https_1.HttpsError("already-exists", ALREADY_CHECKED_IN_MESSAGE);
         }
-        : {})), (data.fullNameEn != null ? { fullNameEn: data.fullNameEn } : {})), (data.fullNameLo != null ? { fullNameLo: data.fullNameLo } : {})), (data.jobTitle != null ? { jobTitle: data.jobTitle } : {})), (data.employeeImage != null
-        ? { employeeImage: data.employeeImage }
-        : {})), (data.note != null ? { note: data.note } : {})), (data.department ? { department: data.department } : {})), (data.workLocation ? { workLocation: data.workLocation } : {})), (data.checkInImageURL
-        ? { checkInImageURL: data.checkInImageURL }
-        : {})), (data.isOffsite ? { isOffsite: true } : {})), (data.deviceLocalId ? { deviceLocalId: data.deviceLocalId } : {})), (data.deviceFingerprint
-        ? { deviceFingerprint: data.deviceFingerprint }
-        : {})), (data.deviceModel ? { deviceModel: data.deviceModel } : {})), (data.accuracy != null ? { checkInAccuracy: data.accuracy } : {})), (checkInIp ? { checkInIp } : {})), (checkInUserAgent ? { checkInUserAgent } : {})), (locationFlags.length > 0
-        ? { checkInLocationFlags: locationFlags }
-        : {})), { updatedAt: new Date().toISOString(), updatedBy: (_f = data.updatedBy) !== null && _f !== void 0 ? _f : data.userUuid }), { merge: true });
+        tx.set(attendanceRef, Object.assign(Object.assign(Object.assign(Object.assign(Object.assign(Object.assign(Object.assign(Object.assign(Object.assign(Object.assign(Object.assign(Object.assign(Object.assign(Object.assign(Object.assign(Object.assign(Object.assign(Object.assign(Object.assign(Object.assign({ _id: attendanceId, uid: data.userUuid, userUuid: data.userUuid, date, dateKey: isoDate, checkInTime: checkTime, status }, (dayLeaveStatus === "morning_leave"
+            ? { morningLeaveDay: true }
+            : {})), policyAttendanceFields(specialPolicy, policyChoice)), (data.location
+            ? {
+                checkInLocation: {
+                    lat: data.location.lat,
+                    lng: data.location.lng,
+                },
+            }
+            : {})), (data.fullNameEn != null ? { fullNameEn: data.fullNameEn } : {})), (data.fullNameLo != null ? { fullNameLo: data.fullNameLo } : {})), (data.jobTitle != null ? { jobTitle: data.jobTitle } : {})), (data.employeeImage != null
+            ? { employeeImage: data.employeeImage }
+            : {})), (data.note != null ? { note: data.note } : {})), (data.department ? { department: data.department } : {})), (data.workLocation ? { workLocation: data.workLocation } : {})), (data.checkInImageURL
+            ? { checkInImageURL: data.checkInImageURL }
+            : {})), (data.isOffsite ? { isOffsite: true } : {})), (data.deviceLocalId ? { deviceLocalId: data.deviceLocalId } : {})), (data.deviceFingerprint
+            ? { deviceFingerprint: data.deviceFingerprint }
+            : {})), (data.deviceModel ? { deviceModel: data.deviceModel } : {})), (data.accuracy != null ? { checkInAccuracy: data.accuracy } : {})), (checkInIp ? { checkInIp } : {})), (checkInUserAgent ? { checkInUserAgent } : {})), (locationFlags.length > 0
+            ? { checkInLocationFlags: locationFlags }
+            : {})), { updatedAt: new Date().toISOString(), updatedBy: (_b = data.updatedBy) !== null && _b !== void 0 ? _b : data.userUuid }), { merge: true });
+    });
     if (locationFlags.length > 0) {
         await logLocationFlagAudit({
             action: "attendance.checkIn.locationFlag",
@@ -1256,6 +1397,9 @@ exports.recordCheckOut = (0, https_1.onCall)(
         .collection("attendance")
         .doc(attendanceId);
     const existingData = (await attendanceRef.get()).data();
+    if ((existingData === null || existingData === void 0 ? void 0 : existingData.isOffsite) === true) {
+        await assertHasTodayOffsiteRequest(data.userUuid, isoDate);
+    }
     // ອ່ານ role / ລາພັກ / ນະໂຍບາຍພິເສດ ສະເພາະເມື່ອກ່ອນເວລາເລີກທີ່ຊ້າສຸດຂອງທຸກກໍລະນີ — ຫຼັງນັ້ນ
     // ທຸກຄົນອອກຕາມເວລາ (leaveFrom ຂອງນະໂຍບາຍມີແຕ່ເລື່ອນເວລາເລີກໃຫ້ໄວຂຶ້ນ)
     const attendanceTimes = await getAttendanceTimes();
@@ -1554,7 +1698,9 @@ function buildResponse(params) {
     const raw = rawAnswers && typeof rawAnswers === "object" && !Array.isArray(rawAnswers) ? rawAnswers : {};
     const visited = assignedIds ? null : (0, forms_1.visitedSections)(sections, raw);
     const scope = visited !== null && visited !== void 0 ? visited : sections;
-    const answers = mode === "salvage" ? (0, forms_1.salvageAnswers)(scope, raw) : (0, forms_1.validateAnswers)(scope, rawAnswers, { partial: mode === "partial" });
+    const answers = mode === "salvage"
+        ? (0, forms_1.salvageAnswers)(scope, raw, caller.uid)
+        : (0, forms_1.validateAnswers)(scope, rawAnswers, { partial: mode === "partial", voterUid: caller.uid });
     const score = isQuizForm(form) ? (0, forms_1.gradeAnswers)(scope, answers, params.answerKey) : null;
     const now = new Date().toISOString();
     const emp = caller.data;
@@ -1874,7 +2020,8 @@ exports.submitFormResponse = (0, https_1.onCall)({ region: "asia-southeast1", co
             startedAt,
             mode: partial ? "partial" : "strict",
         });
-        tx.set(responseRef, doc);
+        // portal ສົ່ງເອງຕອນໝົດເວລາ (ຜູ້ໃຊ້ບໍ່ໄດ້ກົດ) → ໝາຍ "ລະບົບສົ່ງແທນ" — ເຊື່ອສະເພາະຕອນໃກ້/ໝົດເວລາແທ້
+        tx.set(responseRef, payload.auto === true && partial ? Object.assign(Object.assign({}, doc), { autoSubmitted: true }) : doc);
         if (!existing) {
             tx.update(formRef, { responseCount: admin.firestore.FieldValue.increment(1) });
         }
@@ -1927,13 +2074,13 @@ exports.notifyFormOpened = (0, firestore_1.onDocumentWritten)({ document: "forms
     });
     if (audienceDocs.length === 0)
         return;
-    const payload = JSON.stringify({
+    const payload = payloadWithBadge({
         title: isQuizForm(after) ? "📝 ມີແບບທົດສອບໃໝ່!" : "📋 ມີແບບສອບຖາມໃໝ່!",
         body: after.title || "ກະລຸນາເຂົ້າໄປຕອບແບບຟອມ",
         icon: "/apple-icon.png",
         badge: "/SSMI.svg",
         url: `/dashboard/forms/fill?id=${event.params.formId}`,
-    });
+    }, "form-open");
     const notified = await sendPushToEmployeeDocs(audienceDocs, payload, "form-open");
     console.log(`[form-open]: notified ${notified}/${audienceDocs.length} employees for ${event.params.formId}`);
 });
@@ -2050,4 +2197,6 @@ async function submitDraftFor(formRef, uid) {
         return true;
     });
 }
+// SSMI Stock (portal) — see stock.ts
+__exportStar(require("./stock"), exports);
 //# sourceMappingURL=index.js.map

@@ -312,4 +312,47 @@ const branchSections = [
     strict_1.default.deepEqual((0, forms_1.salvageAnswers)(sections, null), {});
     strict_1.default.deepEqual((0, forms_1.salvageAnswers)(sections, ["x"]), {});
 });
+const voteSections = [
+    {
+        id: "v",
+        title: "ໂຫວດ",
+        questions: [
+            {
+                id: "best",
+                type: "employeeVote",
+                title: "ພະນັກງານດີເດັນ",
+                required: true,
+                candidates: [
+                    { uid: "u1", name: "A", department: "IT", jobTitle: "Dev" },
+                    { uid: "u2", name: "B", department: "HR", jobTitle: "HR" },
+                ],
+            },
+        ],
+    },
+];
+(0, node_test_1.test)("validateAnswers employeeVote: ໂຫວດຄົນໃນລາຍຊື່ + ເຫດຜົນໄດ້, ຄົນນອກລາຍຊື່ / ຕົນເອງ / ບໍ່ຕອບ → invalid-argument", () => {
+    strict_1.default.deepEqual((0, forms_1.validateAnswers)(voteSections, { best: { uid: "u2", reason: "  ດີ  " } }, { voterUid: "u1" }), {
+        best: { uid: "u2", reason: "ດີ" },
+    });
+    const bad = (best, voterUid = "u9") => strict_1.default.throws(() => (0, forms_1.validateAnswers)(voteSections, { best }, { voterUid }), isHttpsError("invalid-argument"));
+    bad({ uid: "u1", reason: "x" }, "u1");
+    bad({ uid: "zzz", reason: "x" });
+    bad(["u2"]);
+    bad({ uid: "u2", reason: 5 });
+    bad({ uid: "u2", reason: "x".repeat(1001) });
+    strict_1.default.throws(() => (0, forms_1.validateAnswers)(voteSections, {}, { voterUid: "u9" }), isHttpsError("invalid-argument"));
+});
+(0, node_test_1.test)("validateAnswers employeeVote: ຄຳຖາມບັງຄັບ → ຕ້ອງມີເຫດຜົນ, ບໍ່ບັງຄັບ → ບໍ່ຕ້ອງມີ; ຄຳຕອບເກົ່າ (uid string) ຍັງອ່ານໄດ້", () => {
+    strict_1.default.throws(() => (0, forms_1.validateAnswers)(voteSections, { best: { uid: "u2", reason: "   " } }, { voterUid: "u9" }), isHttpsError("invalid-argument"));
+    strict_1.default.throws(() => (0, forms_1.validateAnswers)(voteSections, { best: "u2" }, { voterUid: "u9" }), isHttpsError("invalid-argument"));
+    const optional = [Object.assign(Object.assign({}, voteSections[0]), { questions: [Object.assign(Object.assign({}, voteSections[0].questions[0]), { required: false })] })];
+    strict_1.default.deepEqual((0, forms_1.validateAnswers)(optional, { best: "u2" }, { voterUid: "u9" }), { best: { uid: "u2", reason: "" } });
+    strict_1.default.deepEqual((0, forms_1.validateAnswers)(optional, { best: { uid: "", reason: "x" } }, { voterUid: "u9" }), {});
+});
+(0, node_test_1.test)("salvageAnswers employeeVote: ຕັດການໂຫວດຕົນເອງອອກ, ເຫດຜົນບໍ່ບັງຄັບ (ໝົດເວລາ)", () => {
+    strict_1.default.deepEqual((0, forms_1.salvageAnswers)(voteSections, { best: { uid: "u1", reason: "x" } }, "u1"), {});
+    strict_1.default.deepEqual((0, forms_1.salvageAnswers)(voteSections, { best: { uid: "u2", reason: "" } }, "u1"), {
+        best: { uid: "u2", reason: "" },
+    });
+});
 //# sourceMappingURL=forms.test.js.map

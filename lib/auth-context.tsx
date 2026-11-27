@@ -79,6 +79,9 @@ function clearAllClientStorage() {
     localStorage.clear()
     sessionStorage.clear()
     restoreDeviceId(deviceId)
+    // ລຶບເລກເທິງໄອຄອນແອັບ (hooks/use-app-badge.ts) — ບໍ່ໃຫ້ຄ້າງໄປຫາຄົນທີ່ login ຕໍ່
+    const nav = navigator as Navigator & { clearAppBadge?: () => Promise<void> }
+    nav.clearAppBadge?.().catch(() => {})
   }
 }
 

@@ -11,6 +11,7 @@ import { ArrowLeft, CheckCircle2, ChevronLeft, ChevronRight, Clock, FileQuestion
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
   Empty,
@@ -78,6 +79,9 @@ import {
   type FormQuestion,
   type FormSection,
   type QuizScore,
+  type VoteCandidate,
+  toVoteAnswer,
+  VOTE_REASON_MAX,
 } from "@/services/forms";
 
 // ເວລາທັງໝົດສະແດງເປັນ Asia/Vientiane — ບໍ່ແມ່ນ timezone ຂອງເຄື່ອງ
@@ -137,12 +141,13 @@ function hasAnswer(value: FormAnswer | undefined): boolean {
   if (value === undefined || value === "") return false;
   if (typeof value === "string") return value.trim() !== "";
   if (Array.isArray(value)) return value.length > 0;
+  if (typeof value === "object") return !!value.uid;
   return true;
 }
 
 // ຕັດຄຳຕອບທີ່ອ້າງເຖິງຄຳຖາມ/ຕົວເລືອກທີ່ admin ລຶບແລ້ວ — ບໍ່ດັ່ງນັ້ນ server ປະຕິເສດ
 // ("ຕົວເລືອກບໍ່ຖືກຕ້ອງ") ໂດຍຜູ້ໃຊ້ບໍ່ເຫັນສາເຫດ
-function sanitizeAnswers(sections: FormSection[], answers: FormAnswers): FormAnswers {
+function sanitizeAnswers(sections: FormSection[], answers: FormAnswers, voterUid?: string): FormAnswers {
   const result: FormAnswers = {};
   for (const q of formQuestions(sections)) {
     const value = answers[q.id];
@@ -155,6 +160,12 @@ function sanitizeAnswers(sections: FormSection[], answers: FormAnswers): FormAns
       if (typeof value === "string" && optionIds.has(value)) result[q.id] = value;
     } else if (q.type === "rating") {
       if (typeof value === "number" && value >= 1 && value <= (q.ratingMax ?? 5)) result[q.id] = value;
+    } else if (q.type === "employeeVote") {
+      // ຜູ້ຖືກໂຫວດທີ່ admin ເອົາອອກແລ້ວ ຫຼື ໂຫວດຕົນເອງ (ຮ່າງເກົ່າ) → ຕັດອອກ ບໍ່ດັ່ງນັ້ນ server ປະຕິເສດ
+      const vote = toVoteAnswer(value);
+      if (vote && vote.uid !== voterUid && (q.candidates ?? []).some((c) => c.uid === vote.uid)) {
+        result[q.id] = vote;
+      }
     } else if (typeof value === "string") {
       result[q.id] = value;
     }
@@ -256,13 +267,13 @@ export default function FillFormPage() {
     const remoteAt = remote?.updatedAt ? new Date(remote.updatedAt).getTime() : 0;
     const draft = local && (!remote || local.savedAt >= remoteAt) ? local.answers : (remote?.answers ?? null);
     if (draft) {
-      setAnswers(sanitizeAnswers(data.form.sections, draft));
+      setAnswers(sanitizeAnswers(data.form.sections, draft, uid));
       setDirty(true);
       toast.info("ກູ້ຄືນຄຳຕອບທີ່ທ່ານຍັງບໍ່ໄດ້ສົ່ງ");
       return;
     }
-    if (data.response) setAnswers(sanitizeAnswers(data.form.sections, data.response.answers));
-  }, [data, editable, storageKey]);
+    if (data.response) setAnswers(sanitizeAnswers(data.form.sections, data.response.answers, uid));
+  }, [data, editable, storageKey, uid]);
 
   useEffect(() => {
     if (dirty && storageKey) writeDraft(storageKey, answers, Date.now() + (timer?.clockOffsetMs ?? 0));
@@ -559,7 +570,11 @@ export default function FillFormPage() {
                 ⏰ ປິດຮັບຄຳຕອບ {formatFormDateTime(form.closeAt)}
               </p>
             )}
-            {editable && <p className="text-destructive text-xs">* ຈຳເປັນຕ້ອງຕອບ</p>}
+            {editable && questions.some((q) => q.required) && (
+              <p className="text-muted-foreground text-xs">
+                <span className="text-destructive">*</span> = ຄຳຖາມທີ່ຈຳເປັນຕ້ອງຕອບ
+              </p>
+            )}
           </CardContent>
         )}
       </Card>
@@ -719,6 +734,7 @@ export default function FillFormPage() {
                     {editable ? (
                       <QuestionInput
                         question={q}
+                        voterUid={uid}
                         value={answers[q.id]}
                         labelledBy={titleId}
                         describedBy={invalid ? errorId : undefined}
@@ -732,7 +748,13 @@ export default function FillFormPage() {
                         correct={response?.correctAnswers?.[q.id]}
                       />
                     )}
-                    {invalid && <FieldError id={errorId}>ກະລຸນາຕອບຄຳຖາມນີ້</FieldError>}
+                    {invalid && (
+                      <FieldError id={errorId}>
+                        {q.type === "employeeVote" && toVoteAnswer(answers[q.id])?.uid
+                          ? "ກະລຸນາໃສ່ເຫດຜົນທີ່ເລືອກ"
+                          : "ກະລຸນາຕອບຄຳຖາມນີ້"}
+                      </FieldError>
+                    )}
                   </FieldSet>
                 </CardContent>
               </Card>
@@ -841,6 +863,31 @@ function ReadOnlyAnswer({
     return (q.type === "radio" ? optionPrefix(i) : "") + q.options![i].label;
   };
 
+  if (q.type === "employeeVote") {
+    const vote = toVoteAnswer(value);
+    const c = q.candidates?.find((x) => x.uid === vote?.uid);
+    if (!c) return <p className="text-muted-foreground text-sm italic">-</p>;
+    return (
+      <div className="bg-muted/50 space-y-2 rounded-md px-3 py-2">
+        <div className="flex items-center gap-3">
+          <Avatar className="h-10 w-10">
+            <AvatarImage src={c.photo} alt="" className="object-cover" />
+            <AvatarFallback>{c.name.slice(0, 1) || "?"}</AvatarFallback>
+          </Avatar>
+          <div className="min-w-0 text-sm">
+            <p className="text-foreground font-medium">{c.name}</p>
+            <p className="text-muted-foreground text-xs">{[c.department, c.jobTitle].filter(Boolean).join(" · ")}</p>
+          </div>
+        </div>
+        {vote?.reason && (
+          <p className="text-foreground text-sm whitespace-pre-wrap">
+            <span className="text-muted-foreground">ເຫດຜົນ: </span>
+            {vote.reason}
+          </p>
+        )}
+      </div>
+    );
+  }
   if (q.type === "rating" && typeof value === "number") {
     return (
       <p className="text-foreground text-sm font-medium">
@@ -863,6 +910,8 @@ function ReadOnlyAnswer({
 
 interface QuestionInputProps {
   question: FormQuestion;
+  // ຜູ້ຕອບ — ໂຫວດພະນັກງານດີເດັນ: card ຂອງຕົນເອງເປັນສີເທົາ ກົດບໍ່ໄດ້
+  voterUid?: string;
   value: FormAnswer | undefined;
   labelledBy: string;
   describedBy?: string;
@@ -910,7 +959,7 @@ function CharCounter({ length, max }: { length: number; max: number }) {
   );
 }
 
-function QuestionInput({ question: q, value, labelledBy, describedBy, invalid, onChange }: QuestionInputProps) {
+function QuestionInput({ question: q, voterUid, value, labelledBy, describedBy, invalid, onChange }: QuestionInputProps) {
   const options = q.options ?? [];
   const aria = {
     "aria-labelledby": labelledBy,
@@ -1007,6 +1056,47 @@ function QuestionInput({ question: q, value, labelledBy, describedBy, invalid, o
           {canClear && <ClearAnswerButton onClear={() => onChange(undefined)} />}
         </div>
       );
+    case "employeeVote": {
+      const vote = toVoteAnswer(value) ?? { uid: "", reason: "" };
+      const reasonId = `${q.id}-reason`;
+      return (
+        <div className="space-y-3">
+          <VoteInput
+            candidates={q.candidates ?? []}
+            voterUid={voterUid}
+            value={vote.uid || undefined}
+            aria={aria}
+            onChange={(uid) => onChange({ uid: String(uid ?? ""), reason: vote.reason })}
+          />
+          {/* ເຫດຜົນທີ່ເລືອກ — ບັງຄັບຕາມ "ບັງຄັບຕອບ" ຂອງຄຳຖາມ */}
+          <div className="space-y-1">
+            <label htmlFor={reasonId} className="text-foreground text-sm font-medium">
+              ເຫດຜົນທີ່ເລືອກ
+              {q.required ? (
+                <span className="text-destructive ml-1" aria-hidden="true">
+                  *
+                </span>
+              ) : (
+                <span className="text-muted-foreground ml-1 text-xs font-normal">(ບໍ່ບັງຄັບ)</span>
+              )}
+            </label>
+            <Textarea
+              id={reasonId}
+              value={vote.reason}
+              onChange={(e) => onChange({ uid: vote.uid, reason: e.target.value })}
+              maxLength={VOTE_REASON_MAX}
+              rows={3}
+              placeholder={vote.uid ? "ເປັນຫຍັງຈຶ່ງເລືອກຄົນນີ້?" : "ເລືອກຜູ້ຖືກໂຫວດກ່ອນ"}
+              disabled={!vote.uid}
+              aria-required={q.required || undefined}
+              aria-invalid={(invalid && !!vote.uid) || undefined}
+            />
+            <CharCounter length={vote.reason.length} max={VOTE_REASON_MAX} />
+          </div>
+          {canClear && <ClearAnswerButton onClear={() => onChange(undefined)} />}
+        </div>
+      );
+    }
     case "rating":
       return (
         <div className="space-y-2">
@@ -1020,6 +1110,62 @@ function QuestionInput({ question: q, value, labelledBy, describedBy, invalid, o
         </div>
       );
   }
+}
+
+// ໂຫວດພະນັກງານດີເດັນ: card ຮູບ + ຊື່ ພະແນກ ຕຳແໜ່ງ ເລືອກໄດ້ 1 ຄົນ (radiogroup).
+// ຜູ້ຕອບມີຊື່ເປັນຜູ້ຖືກໂຫວດ → card ຂອງຕົນເອງສີເທົາ ກົດບໍ່ໄດ້ (server ກວດຊ້ຳ: validateAnswers voterUid)
+function VoteInput({
+  candidates,
+  voterUid,
+  value,
+  aria,
+  onChange,
+}: {
+  candidates: VoteCandidate[];
+  voterUid?: string;
+  value: string | undefined;
+  aria: Record<string, string | boolean | undefined>;
+  onChange: (value: FormAnswer | undefined) => void;
+}) {
+  if (candidates.length === 0) {
+    return <p className="text-muted-foreground text-sm">ບໍ່ມີລາຍຊື່ຜູ້ຖືກໂຫວດ</p>;
+  }
+  return (
+    <div role="radiogroup" {...aria} className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
+      {candidates.map((c) => {
+        const isSelf = !!voterUid && c.uid === voterUid;
+        const selected = value === c.uid;
+        return (
+          <button
+            key={c.uid}
+            type="button"
+            role="radio"
+            aria-checked={selected}
+            disabled={isSelf}
+            onClick={() => onChange(c.uid)}
+            className={cn(
+              "relative flex flex-col items-center gap-2 rounded-xl border-2 p-3 text-center transition-colors",
+              "focus-visible:ring-ring focus-visible:ring-2 focus-visible:outline-none",
+              selected ? "border-primary bg-primary/5" : "border-border hover:border-primary/40",
+              isSelf && "bg-muted hover:border-border cursor-not-allowed opacity-60 grayscale",
+            )}
+          >
+            {selected && <CheckCircle2 className="text-primary absolute top-2 right-2 h-5 w-5" aria-hidden="true" />}
+            <Avatar className="h-16 w-16">
+              <AvatarImage src={c.photo} alt="" className="object-cover" />
+              <AvatarFallback className="text-lg">{c.name.slice(0, 1) || "?"}</AvatarFallback>
+            </Avatar>
+            <div className="min-w-0 space-y-0.5">
+              <p className="text-foreground text-sm leading-tight font-semibold">{c.name}</p>
+              {c.department && <p className="text-muted-foreground text-xs">{c.department}</p>}
+              {c.jobTitle && <p className="text-muted-foreground text-xs">{c.jobTitle}</p>}
+              {isSelf && <p className="text-muted-foreground text-xs font-medium">(ໂຫວດຕົນເອງບໍ່ໄດ້)</p>}
+            </div>
+          </button>
+        );
+      })}
+    </div>
+  );
 }
 
 // ຄະແນນ: <= 5 ໃຊ້ດາວ (shadcn ບໍ່ມີ — radiogroup ທີ່ຂຽນເອງ, ໃຊ້ປຸ່ມລູກສອນໄດ້),

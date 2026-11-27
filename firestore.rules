@@ -28,10 +28,11 @@ rules_version = '2';
 //   - employeeCompensation collection + employees/{uid}/documents + employees/{uid}/devices
 //     subcollections (self/admin/HR-manager scoped — see bug [7] above)
 //
-// KEPT (intentional, see comments):
-//   - employees read: if true   — registration page needs unauthenticated duplicate check
-//   - employees create: if true — employee registration flow
-//   ⚠️  Consider moving these to a Cloud Function when registration flow allows it
+// CLOSED 2026-11-26 (were "KEPT" open for registration):
+//   - employees read: if true   → isSignedIn() (register.tsx checks duplicate tel after sign-up)
+//   - employees create: if true → false; registration goes through Cloud Function
+//     registerEmployee (HRM-System-SSMI functions/src/registration.ts). users create → false too,
+//     users.role not self-editable, adminSettings/registerAccess (the password) IT/LPB only.
 //
 // MERGED 2026-09-14 — portal + admin (HRM-System-SSMI) rules, which had drifted apart
 // while both repos deploy to the same project. This file is the union:
@@ -148,12 +149,97 @@ service cloud.firestore {
         && offsiteSlotUndecided(approvals, 2);
     }
 
+    // HR / manager side of offsite (admin app) — unrestricted update, as before.
+    function isOffsiteManager() {
+      let emp = get(/databases/$(database)/documents/employees/$(request.auth.uid)).data;
+      let rolesUid = emp.get('rolesUid', null);
+      let role = rolesUid != null
+        ? get(/databases/$(database)/documents/roles/$(rolesUid)).data.role
+        : {};
+      return isSignedIn()
+        && (role.get('manageOffsite', false) == true
+          || role.get('highManageOffsite', false) == true);
+    }
+
+    // Portal department head (approveDepartment / approveBranch).
+    function isOffsiteDeptApprover() {
+      let emp = get(/databases/$(database)/documents/employees/$(request.auth.uid)).data;
+      let rolesUid = emp.get('rolesUid', null);
+      let role = rolesUid != null
+        ? get(/databases/$(database)/documents/roles/$(rolesUid)).data.role
+        : {};
+      return isSignedIn()
+        && (role.get('approveDepartment', false) == true
+          || role.get('approveBranch', false) == true);
+    }
+
+    // Slot i of the new approvals equals slot i of the stored ones (both absent counts as equal).
+    function offsiteSlotUnchanged(i) {
+      let before = resource.data.get('approvals', []);
+      let after = request.resource.data.get('approvals', []);
+      return (before.size() <= i && after.size() <= i)
+        || (before.size() > i && after.size() > i && before[i] == after[i]);
+    }
+
+    // Department head records a decision (updateOffsiteApproval): only the
+    // approval fields change, and the hr / manager slots are left alone.
+    function isOffsiteDeptDecision() {
+      return resource.data.status == 'pending'
+        && request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['approvals', 'status', 'rejectReason', 'updatedAt', 'updatedBy'])
+        && offsiteSlotUnchanged(1)
+        && offsiteSlotUnchanged(2);
+    }
+
+    // The department head who approved may edit the request while it is pending
+    // and neither hr nor manager has decided. Mirrors canApproverEditOffsite in
+    // services/offsite-approval.ts. Their own decision (slot 0) must survive the
+    // edit; a type switch may rebuild the later slots, but only as undecided.
+    function isOffsiteApproverEdit() {
+      let approvals = resource.data.get('approvals', []);
+      let after = request.resource.data.get('approvals', []);
+      return resource.data.status == 'pending'
+        && approvals.size() > 0
+        && approvals[0] != null
+        && approvals[0].role == 'departmentHead'
+        && approvals[0].decision == 'approved'
+        && approvals[0].get('reviewedByUid', null) == request.auth.uid
+        && offsiteSlotUndecided(approvals, 1)
+        && offsiteSlotUndecided(approvals, 2)
+        && offsiteSlotUnchanged(0)
+        && offsiteSlotUndecided(after, 1)
+        && offsiteSlotUndecided(after, 2)
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+          'status', 'rejectReason', 'requester', 'requestNo',
+          'createdByUid', 'createdBy', 'createdAt'
+        ]);
+    }
+
     function isIT() {
       let emp = get(/databases/$(database)/documents/employees/$(request.auth.uid)).data;
       let rolesUid = emp.get('rolesUid', null);
       return request.auth != null
         && rolesUid != null
         && get(/databases/$(database)/documents/roles/$(rolesUid)).data.role.isIT == true;
+    }
+
+    // ສິດເມນູ sidebar ທີ່ເພີ່ມໃໝ່ (viewReport* / manageReport* / manageMovement / manageSystemSetting —
+    // role-management/form.tsx). role ເກົ່າທີ່ຍັງບໍ່ມີ key → ໃຊ້ rule ເດີມ (legacy) ຈົນກວ່າຈະບັນທຶກ role ໃໝ່;
+    // ກົງກັບ LEGACY_PERMISSION_FALLBACKS ໃນ frontend helpers/permission.ts.
+    // ມີ key ແລ້ວ → key ຕ້ອງເປັນ true (legacy ບໍ່ມີຜົນ — ເອົາສິດອອກໄດ້ແທ້)
+    function rolePermOr(key, legacy) {
+      let emp = get(/databases/$(database)/documents/employees/$(request.auth.uid)).data;
+      let rolesUid = emp.get('rolesUid', null);
+      let role = rolesUid != null
+        ? get(/databases/$(database)/documents/roles/$(rolesUid)).data.get('role', {})
+        : {};
+      return isSignedIn()
+        && (role.get(key, null) == null ? legacy : role.get(key, false) == true);
+    }
+
+    // ຕັ້ງຄ່າລະບົບ (ເວລາເຂົ້າວຽກ / ນະໂຍບາຍພິເສດ / ການເດີນທາງ) — legacy: IT, LPB (+ Admin ສຳລັບ trip/specialPolicy)
+    function canManageSystemSetting(legacy) {
+      return rolePermOr('manageSystemSetting', legacy);
     }
 
     // HR permission for employee_movements + employees writes made on behalf of others
@@ -167,11 +253,15 @@ service cloud.firestore {
 
     // ==========================================================
     // employees
-    // ⚠️ read/create open — required for registration duplicate-check flow
     // ==========================================================
+    // ປິດ 2026-11-26: ເດີມ `read: if true; create: if true` — ໃຜກໍ່ໄດ້ (ບໍ່ login) ດຶງຂໍ້ມູນ
+    // ພະນັກງານທັງໝົດ ແລະ ສ້າງ doc ທີ່ມີ rolesUid ຂອງ role admin ໃຫ້ຕົນເອງໄດ້ (ຍົກລະດັບສິດ).
+    // ການລົງທະບຽນ (register.tsx, HRM-System-SSMI) ສ້າງ doc ຜ່ານ Cloud Function registerEmployee
+    // (functions/src/registration.ts) ທີ່ກວດລະຫັດເຂົ້າຟອມ + ເບີໂທຊ້ຳຢູ່ server — client ສ້າງເອງບໍ່ໄດ້ອີກ
+    // (ເດີມໃຜກໍ່ສ້າງ doc ຂອງຕົນເອງໄດ້ ແລ້ວ checkUserWhitelist ກໍ່ຍອມຮັບບັນຊີນັ້ນເປັນພະນັກງານ).
     match /employees/{docId} {
-      allow read: if true;
-      allow create: if true;
+      allow read: if isSignedIn();
+      allow create: if false;
       // isEmployeeManager() ເພີ່ມເຂົ້າ — ຈຳເປັນສຳລັບ employee_movements transaction ທີ່
       // HR (ບໍ່ແມ່ນ admin) ອັບເດດ employees doc ຂອງຄົນອື່ນ
       //
@@ -243,10 +333,13 @@ service cloud.firestore {
     // ==========================================================
     // users  (deduplicated — was 3 identical blocks)
     // ==========================================================
+    // users.role ໃຊ້ກັ້ນໜ້າໃນແອັບ admin (ProtectedRoute / AuthContext) — ຫ້າມແກ້ເອງ.
+    // ສ້າງໂດຍ registerEmployee (Cloud Function) ເທົ່ານັ້ນ.
     match /users/{docId} {
       allow read: if isSignedIn();
-      allow create: if isSignedIn() && request.auth.uid == docId;
-      allow update: if isSignedIn() && request.auth.uid == docId;
+      allow create: if false;
+      allow update: if isSignedIn() && request.auth.uid == docId
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['role', 'status']);
       allow delete: if false;
     }
 
@@ -459,7 +552,8 @@ service cloud.firestore {
               && request.resource.data.diff(resource.data).affectedKeys()
                 .hasOnly(['status', 'updatedAt', 'updatedBy']))
           ))
-          || isApprover()
+          || (isOffsiteDeptApprover() && (isOffsiteDeptDecision() || isOffsiteApproverEdit()))
+          || isOffsiteManager()
           || isAdmin()
         );
 
@@ -508,7 +602,10 @@ service cloud.firestore {
     // ==========================================================
     match /reportAttendance/{docId} {
       allow read: if isSignedIn();
-      allow write: if isAdmin();
+      // client ແກ້ສະເພາະໝາຍເຫດ (remark / segmentRemarks) ຈາກໜ້າລາຍງານການເຂົ້າວຽກ — Cloud Function ຂຽນສ່ວນອື່ນ (Admin SDK)
+      allow update: if rolePermOr('manageReportCheckIn', isAdmin())
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['remark', 'segmentRemarks']);
+      allow create, delete: if isAdmin();
     }
 
     // ==========================================================
@@ -526,24 +623,29 @@ service cloud.firestore {
     // ==========================================================
     match /reportLeave/{docId} {
       allow read: if isSignedIn();
-      allow write: if isAdmin();
+      // ໜ້າລາຍງານການຂໍລາພັກ ແກ້ວັນພັກຍົກມາຈາກປີກ່ອນ (manageReportLeave)
+      allow update: if rolePermOr('manageReportLeave', isAdmin());
+      allow create, delete: if isAdmin();
     }
 
     // ==========================================================
     // adminSettings
     // ==========================================================
     match /adminSettings/{docId} {
-      // registerAccess ຕ້ອງອ່ານໄດ້ແບບ public — /register ຖືກເປີດກ່ອນ sign in
-      // (ໜ້າ gate ລະຫັດຜ່ານທີ່ໃຊ້ຄວບຄຸມການເຂົ້າຟອມລົງທະບຽນພະນັກງານໃໝ່)
-      allow read: if docId == 'registerAccess' || isSignedIn();
+      // registerAccess ມີລະຫັດເຂົ້າຟອມລົງທະບຽນ: ອ່ານໄດ້ສະເພາະຜູ້ແກ້ (IT / LPB). ໜ້າ /register ກວດລະຫັດ
+      // ຜ່ານ Cloud Function checkRegisterAccess (ເດີມ public read → ໃຜກໍ່ເຫັນລະຫັດ).
+      allow read: if docId == 'registerAccess' ? (isIT() || isLPB()) : isSignedIn();
       // registerAccess ແລະ employeeSelfEdit: isIT ຫຼື isLPB ແກ້ໄດ້ (system-setting/index.tsx
       // ສະແດງ 2 ອັນນີ້ໃຫ້ isLPB ນຳແລ້ວ) — doc ອື່ນໃນ collection ນີ້ (forceLogoutAdmin/
       // forceLogoutPortal, ສະແດງໃຫ້ isIT ຢ່າງດຽວ) ຍັງຈຳກັດ isIT ຄືເກົ່າ, ບໍ່ຢາກໃຫ້ isLPB
       // ໄດ້ສິດ force-logout ໄປນຳໂດຍບໍ່ຕັ້ງໃຈ.
       // attendanceTimes (ຕັ້ງເວລາ check in / out — system-setting/attendance-time.tsx) ຄືກັນ: isIT ຫຼື isLPB
-      allow write: if docId == 'registerAccess' || docId == 'employeeSelfEdit' || docId == 'attendanceTimes'
-        ? (isIT() || isLPB())
-        : isIT();
+      // attendanceTimes ໃຊ້ສິດ manageSystemSetting (role ເກົ່າ = IT / LPB ຄືເກົ່າ)
+      allow write: if docId == 'attendanceTimes'
+        ? canManageSystemSetting(isIT() || isLPB())
+        : docId == 'registerAccess' || docId == 'employeeSelfEdit'
+          ? (isIT() || isLPB())
+          : isIT();
     }
 
     // ==========================================================
@@ -564,9 +666,8 @@ service cloud.firestore {
 
       // 2-4. ສ້າງ/ແກ້ໄຂ/ລຶບ: ຕ້ອງເປັນ IT, Admin, ຫຼື LPB ເທົ່ານັ້ນ
       // (ບໍ່ມີເງື່ອນໄຂ 3 ມື້ອີກຕໍ່ໄປ — canEditTrip() ຖືກຕັດອອກ)
-      allow create: if isIT() || isAdmin() || isLPB();
-      allow update: if isIT() || isAdmin() || isLPB();
-      allow delete: if isIT() || isAdmin() || isLPB();
+      // manageSystemSetting (role ເກົ່າ = IT / Admin / LPB ຄືເກົ່າ)
+      allow create, update, delete: if canManageSystemSetting(isIT() || isAdmin() || isLPB());
     }
 
     // ==========================================================
@@ -575,7 +676,7 @@ service cloud.firestore {
     // ==========================================================
     match /specialPolicy/{docId} {
       allow read: if isSignedIn();
-      allow create, update, delete: if isIT() || isAdmin() || isLPB();
+      allow create, update, delete: if canManageSystemSetting(isIT() || isAdmin() || isLPB());
     }
 
     // function canEditTrip() {
@@ -613,39 +714,193 @@ service cloud.firestore {
     // ==========================================================
     match /employee_movements/{docId} {
       allow read: if isSignedIn();
-      // ສ້າງ/ຍົກເລີກໄດ້ສະເພາະ HR/Admin (isEmployeeManager — role.manageEmployee)
+      // ສ້າງ/ຍົກເລີກ: manageMovement (role ເກົ່າ = Admin / HR manageEmployee ຄືເກົ່າ)
       // ບໍ່ອະນຸຍາດລຶບ (isLocked — cancel() ຂຽນຜ່ານ update ເທົ່ານັ້ນ)
-      allow create: if isAdmin() || isEmployeeManager();
-      allow update: if isAdmin() || isEmployeeManager();
+      allow create, update: if rolePermOr('manageMovement', isAdmin() || isEmployeeManager());
       allow delete: if false;
     }
 
     // ==========================================================
-    // forms — ແບບຟອມ / ແບບສອບຖາມ. ສ້າງ/ເບິ່ງຜົນ: IT, LPB, HR (manageEmployee) ຈາກ admin.
+    // forms + questionBanks: ສິດລະດັບ doc (field `access`, ເບິ່ງ frontend services/contentAccess.ts)
+    //   all = ທຸກຄົນທີ່ເຂົ້າໂມດູນໄດ້ · me = ສະເພາະຜູ້ສ້າງ · clevel = ຜູ້ສ້າງ + department "C Level"
+    // list query ຕ້ອງກອງດ້ວຍ access == "all" / createdByUid == uid / access == "clevel" (ແຍກ query)
+    // ເພື່ອໃຫ້ rules ພິສູດໄດ້ — doc ເກົ່າທີ່ບໍ່ມີ access ຕ້ອງ backfill (scripts/backfill-content-access.js)
+    // ==========================================================
+    // ສິດຈາກ role (role-management/form.tsx) — role ທີ່ບໍ່ມີ key = false
+    function hasRolePerm(key) {
+      let emp = get(/databases/$(database)/documents/employees/$(request.auth.uid)).data;
+      let rolesUid = emp.get('rolesUid', null);
+      return isSignedIn()
+        && rolesUid != null
+        && get(/databases/$(database)/documents/roles/$(rolesUid)).data.role.get(key, false) == true;
+    }
+
+    // ຈັດການ = ເບິ່ງໄດ້ນຳ (ກົງກັບ frontend helpers/permission.ts)
+    function canManageForms() {
+      return hasRolePerm('manageForm');
+    }
+
+    function canViewForms() {
+      return hasRolePerm('viewForm') || canManageForms();
+    }
+
+    function canManageBanks() {
+      return hasRolePerm('manageQuestionBank');
+    }
+
+    // ຜູ້ຈັດການຟອມຕ້ອງອ່ານຄັງໄດ້ນຳ (ເລືອກ / ສຸ່ມຄຳຖາມເຂົ້າຟອມໃນ builder)
+    function canViewBanks() {
+      return hasRolePerm('viewQuestionBank') || canManageBanks() || canManageForms();
+    }
+
+    function isCLevel() {
+      let emp = get(/databases/$(database)/documents/employees/$(request.auth.uid)).data;
+      return emp.get('department', {}).get('title', '') == 'C Level';
+    }
+
+    // ບໍ່ມີ field access (doc ເກົ່າ) = "all"
+    function canAccessContent(data) {
+      let access = data.get('access', 'all');
+      return access == 'all'
+        || data.get('createdByUid', '') == request.auth.uid
+        || (access == 'clevel' && isCLevel());
+    }
+
+    function canAccessForm(formId) {
+      return canAccessContent(get(/databases/$(database)/documents/forms/$(formId)).data);
+    }
+
+    function isValidAccessValue(data) {
+      return data.get('access', 'all') in ['all', 'me', 'clevel'];
+    }
+
+    function isValidContentCreate() {
+      return request.resource.data.createdByUid == request.auth.uid
+        && isValidAccessValue(request.resource.data);
+    }
+
+    // ຜູ້ສ້າງເທົ່ານັ້ນປ່ຽນ access ໄດ້; createdByUid ຫ້າມປ່ຽນ — ຍົກເວັ້ນ doc ເກົ່າທີ່ບໍ່ມີ createdByUid
+    // ຜູ້ແກ້ໄຂຄົນທຳອິດ "ຮັບເປັນເຈົ້າຂອງ" ໄດ້ (ບໍ່ດັ່ງນັ້ນຕັ້ງ "me" ແລ້ວບໍ່ມີໃຜເຫັນ)
+    function isValidContentUpdate() {
+      let before = resource.data;
+      let after = request.resource.data;
+      let oldOwner = before.get('createdByUid', '');
+      let newOwner = after.get('createdByUid', '');
+      return isValidAccessValue(after)
+        && (newOwner == oldOwner || (oldOwner == '' && newOwner == request.auth.uid))
+        && (after.get('access', 'all') == before.get('access', 'all') || newOwner == request.auth.uid);
+    }
+
+    // ==========================================================
+    // forms — ແບບຟອມ / ແບບສອບຖາມ. ເບິ່ງ/ເບິ່ງຜົນ: viewForm, ສ້າງ/ແກ້ໄຂ: manageForm (role).
     // ພະນັກງານບໍ່ອ່ານ/ຂຽນໂດຍກົງ — portal ໃຊ້ callable listMyForms / getMyForm /
     // submitFormResponse (hrm-portal-ssmi functions) ເພາະ rules ພິສູດ audienceKeys ຂອງ
     // list query ບໍ່ໄດ້. responses/{uid}: ຂຽນໂດຍ submitFormResponse ເທົ່ານັ້ນ (ລວມຄະແນນ Quiz).
     // ==========================================================
     match /forms/{formId} {
-      allow read, write: if isIT() || isLPB() || isEmployeeManager();
+      allow read: if canViewForms() && (resource == null || canAccessContent(resource.data));
+      allow create: if canManageForms() && isValidContentCreate();
+      allow update: if canManageForms() && canAccessContent(resource.data) && isValidContentUpdate();
+      allow delete: if canManageForms() && canAccessContent(resource.data);
 
       match /responses/{uid} {
-        allow read: if isIT() || isLPB() || isEmployeeManager();
+        allow read: if canViewForms() && canAccessForm(formId);
         allow write: if false;
       }
 
-      // private/answerKey — ເສີຍ Quiz. ພະນັກງານອ່ານບໍ່ໄດ້; submitFormResponse ອ່ານດ້ວຍ Admin SDK
+      // private/answerKey — ເສີຍ Quiz. ພະນັກງານອ່ານບໍ່ໄດ້; submitFormResponse ອ່ານດ້ວຍ Admin SDK.
+      // ຟອມໃໝ່: batch ດຽວກັບການສ້າງຟອມ → getAfter ເຫັນ doc ຟອມທີ່ກຳລັງສ້າງ
       match /private/{docId} {
-        allow read, write: if isIT() || isLPB() || isEmployeeManager();
+        allow read: if canViewForms() && canAccessForm(formId);
+        allow write: if canManageForms()
+          && canAccessContent(getAfter(/databases/$(database)/documents/forms/$(formId)).data);
+      }
+
+      // drafts/{uid} — ຮ່າງຄຳຕອບຂອງຟອມຈັບເວລາ: portal ຂຽນເອງທຸກຄັ້ງທີ່ຕອບ/ອອກຈາກແອັບ ເພື່ອໃຫ້ cron
+      // syncFormSchedules (portal functions) ສົ່ງແທນຄົນທີ່ປິດແອັບກ່ອນໝົດເວລາ. ຂຽນໄດ້ສະເພາະຂອງຕົນ ແລະ ຕອນ
+      // attempt (ກົດ "ເລີ່ມຕອບ" ແລ້ວ) ຍັງບໍ່ສົ່ງ. updatedAt ຕ້ອງເປັນເວລາ server — server ນັບສະເພາະຮ່າງທີ່ຂຽນ
+      // ກ່ອນໝົດເວລາ ແລະ ກວດຄຳຕອບຄືນທຸກຂໍ້. ອ່ານຄືນຜ່ານ getMyForm (ບໍ່ອ່ານໂດຍກົງ)
+      match /drafts/{uid} {
+        allow create, update: if isSignedIn()
+          && request.auth.uid == uid
+          && request.resource.data.keys().hasOnly(['uid', 'answers', 'updatedAt'])
+          && request.resource.data.uid == uid
+          && request.resource.data.answers is map
+          && request.resource.data.updatedAt == request.time
+          && get(/databases/$(database)/documents/forms/$(formId)/attempts/$(uid)).data.finalized == false;
       }
     }
 
     // ==========================================================
-    // questionBanks — ຄັງຄຳຖາມ (ມີເສີຍ) ສຳລັບສ້າງແບບຟອມ. ສະເພາະ IT, LPB, HR ຄືກັບ forms —
+    // questionBanks — ຄັງຄຳຖາມ (ມີເສີຍ) ສຳລັບສ້າງແບບຟອມ. viewQuestionBank / manageQuestionBank —
     // ພະນັກງານບໍ່ເຄີຍອ່ານ (ຄຳຖາມຖືກສຳເນົາເຂົ້າຟອມ, ເສີຍໄປຢູ່ forms/{id}/private/answerKey)
     // ==========================================================
     match /questionBanks/{bankId} {
-      allow read, write: if isIT() || isLPB() || isEmployeeManager();
+      allow read: if canViewBanks() && (resource == null || canAccessContent(resource.data));
+      allow create: if canManageBanks() && isValidContentCreate();
+      allow update: if canManageBanks() && canAccessContent(resource.data) && isValidContentUpdate();
+      allow delete: if canManageBanks() && canAccessContent(resource.data);
+    }
+
+    // ==========================================================
+    // SSMI Stock (React portal) — functions/src/stock.ts
+    // Read: roles with accessStock. Write: Cloud Functions only (Admin SDK).
+    // stock_logs: flag stockLogs (role ເກົ່າ: stockRole Admin / Audit / IT). Feedback: not readable.
+    // ==========================================================
+    function stockRole() {
+      let emp = get(/databases/$(database)/documents/employees/$(request.auth.uid)).data;
+      let rolesUid = emp.get('rolesUid', null);
+      return rolesUid == null
+        ? ''
+        : get(/databases/$(database)/documents/roles/$(rolesUid)).data.get('role', {}).get('stockRole', '');
+    }
+
+    // Read scope per user, written only by the stockSyncProfile Cloud Function
+    // (stockReadProfile in functions/src/stock.ts). The portal builds its queries from the
+    // same doc, so every query it sends is provable here (rules are not filters).
+    function stockProfile() {
+      return get(/databases/$(database)/documents/stock_users/$(request.auth.uid)).data;
+    }
+
+    // Own requests (uid; or name for requests imported from Sheets, which have no uid),
+    // whole branch, own LPB departments (+ restocks for LPB HR), or the branch's
+    // "Pending Warehouse" queue.
+    function canReadStockRequest(r) {
+      let p = stockProfile();
+      return p.seeAll == true
+        || r.get('requesterUid', '') == request.auth.uid
+        || r.get('requester', '') == p.name
+        || (r.branch == p.branch
+            && (p.readBranch == true
+                || r.department in p.readDepts
+                || (p.get('readRestock', false) == true && r.get('type', '') == 'restock')
+                || (p.pendingWarehouse == true && r.status == 'Pending Warehouse')));
+    }
+
+    match /stock_users/{uid} {
+      allow read: if isSignedIn() && request.auth.uid == uid;
+      allow write: if false;
+    }
+
+    match /stock_products/{id} {
+      allow read: if hasRolePerm('accessStock')
+        && (stockProfile().seeAll == true || resource.data.branch == stockProfile().branch);
+      allow write: if false;
+    }
+
+    match /stock_requests/{id} {
+      allow read: if hasRolePerm('accessStock') && canReadStockRequest(resource.data);
+      allow write: if false;
+    }
+
+    match /stock_logs/{id} {
+      allow read: if hasRolePerm('accessStock')
+        && (hasRolePerm('stockLogs') || stockRole() in ['Admin', 'Audit', 'IT']);
+      allow write: if false;
+    }
+
+    match /stock_feedback/{id} {
+      allow read, write: if false;
     }
 
     // ==========================================================

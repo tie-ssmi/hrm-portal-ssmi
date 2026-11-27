@@ -6,6 +6,12 @@ import webpush from "web-push";
 import { sendResendEmail } from "./email/resend";
 import { assertCallerOwnsAttendance } from "./attendance-auth";
 import {
+  NO_OFFSITE_REQUEST_CODE,
+  NO_OFFSITE_REQUEST_MESSAGE,
+  pickTodayOffsiteRequest,
+  type OffsiteRequestLike,
+} from "./offsite-today";
+import {
   calcWorkHours,
   computeOTCheckInStatus,
   pickTodayOTRequest,
@@ -689,9 +695,10 @@ export const checkAttendanceAt814 = onSchedule(
 // ໃນ NotificationProvider.tsx ທີ່ໄດ້ຮັບສະເພາະຕອນເປີດແທັບຄ້າງໄວ້)
 // =========================================================================
 
+// payload: string ດຽວກັນທຸກຄົນ, ຫຼື function ສ້າງ payload ຕໍ່ຄົນ (ເຊັ່ນ ມີ badgeCount ຂອງແຕ່ລະຄົນ)
 async function sendPushToEmployeeDocs(
   employeeDocs: FirebaseFirestore.DocumentSnapshot[],
-  payload: string,
+  payload: string | ((empDoc: FirebaseFirestore.DocumentSnapshot) => Promise<string>),
   tag: string,
 ): Promise<number> {
   const db = admin.firestore();
@@ -708,9 +715,10 @@ async function sendPushToEmployeeDocs(
           .get();
         if (devicesSnap.empty) return false;
 
+        const body = typeof payload === "string" ? payload : await payload(empDoc);
         const deviceResults = await Promise.all(
           devicesSnap.docs.map((deviceDoc) =>
-            sendToDevice(db, empDoc.id, deviceDoc, payload, tag),
+            sendToDevice(db, empDoc.id, deviceDoc, body, tag),
           ),
         );
         return deviceResults.some(Boolean);
@@ -720,6 +728,143 @@ async function sendPushToEmployeeDocs(
   }
 
   return notified;
+}
+
+// =========================================================================
+// 🔢 App Badge — ເລກເທິງໄອຄອນແອັບ ທີ່ສົ່ງໄປກັບ push (badgeCount → public/sw.js)
+// ຕ້ອງນັບແບບດຽວກັບ client (hooks/use-app-badge.ts):
+//   ຄຳຂໍທີ່ລໍຖ້າຂ້ອຍອະນຸມັດ (ຄືກັບ components/NotificationProvider.tsx)
+//   + ແບບຟອມທີ່ເປີດຢູ່ ແລະ ຍັງບໍ່ໄດ້ສົ່ງ (ຄືກັບ listMyForms: status open && !submittedAt)
+// ຖ້າບໍ່ກົງກັນ ເລກເທິງໄອຄອນຈະກະໂດດເມື່ອເປີດແອັບ.
+// =========================================================================
+
+type BadgeContext = {
+  rolesById?: Promise<Map<string, Record<string, unknown>>>;
+  openForms?: Promise<FirebaseFirestore.QueryDocumentSnapshot[]>;
+};
+
+const refId = (v: any): string | undefined =>
+  typeof v === "string" ? v : v?.uuid || v?.uid || v?.id || undefined;
+
+function isPendingAtDepartmentHead(data: Record<string, any>): boolean {
+  return (
+    Array.isArray(data.approvals) &&
+    data.approvals.some((a: any) => a?.role === "departmentHead" && a?.decision === "pending")
+  );
+}
+
+async function countPendingApprovals(
+  db: FirebaseFirestore.Firestore,
+  uid: string,
+  emp: Record<string, any>,
+  ctx: BadgeContext,
+): Promise<number> {
+  const workLocationId = refId(emp.workLocation);
+  const departmentId = refId(emp.department);
+  if (!workLocationId || !departmentId) return 0;
+
+  // ສິດອ່ານແບບດຽວກັບ resolveEmployeesWithRoleFlag: userRoles/{uid}.roleId → roles/{id}.role
+  const userRole = await db.collection("userRoles").doc(uid).get();
+  const roleId = userRole.data()?.roleId as string | undefined;
+  if (!roleId) return 0;
+  ctx.rolesById ??= db
+    .collection("roles")
+    .get()
+    .then((s) => new Map(s.docs.map((d) => [d.id, (d.data()?.role ?? {}) as Record<string, unknown>])));
+  const perms = (await ctx.rolesById).get(roleId) ?? {};
+  const canBranch = perms.approveBranch === true;
+  if (!canBranch && perms.approveDepartment !== true) return 0;
+
+  const leavesQ = canBranch
+    ? db.collection("leaves")
+        .where("status", "==", "pending")
+        .where("workLocationUid", "==", workLocationId)
+    : db.collection("leaves")
+        .where("status", "==", "pending")
+        .where("workLocationUid", "==", workLocationId)
+        .where("departmentUid", "==", departmentId);
+  const workQ = canBranch
+    ? db.collection("workOutside")
+        .where("status", "==", "pending")
+        .where("requester.workLocation.uuid", "==", workLocationId)
+    : db.collection("workOutside")
+        .where("status", "==", "pending")
+        .where("departmentUid", "==", departmentId);
+
+  const [leaves, works] = await Promise.all([leavesQ.get(), workQ.get()]);
+  const leaveCount = leaves.docs.filter((d) => {
+    const data = d.data();
+    return data.leaveUserUuid !== uid && isPendingAtDepartmentHead(data);
+  }).length;
+  const workCount = works.docs.filter((d) => {
+    const data = d.data();
+    const loc =
+      data.requesterWorkLocationUid ||
+      data.requester?.workLocation?.uid ||
+      data.requester?.workLocation?.uuid ||
+      data.requester?.workLocation?.id;
+    return loc === workLocationId && data.createdByUid !== uid && isPendingAtDepartmentHead(data);
+  }).length;
+  return leaveCount + workCount;
+}
+
+async function countOpenUnansweredForms(
+  db: FirebaseFirestore.Firestore,
+  uid: string,
+  emp: Record<string, any>,
+  ctx: BadgeContext,
+): Promise<number> {
+  // ອ່ານຟອມຄັ້ງດຽວຕໍ່ການສົ່ງ push (ໃຊ້ຮ່ວມທຸກຜູ້ຮັບ). status ທີ່ເກັບອາດຊ້າກວ່າ schedule
+  // ສູງສຸດ 5 ນາທີ (syncFormSchedules) → ອ່ານ scheduled ນຳ ແລ້ວໃຊ້ formState ຕັດສິນ
+  ctx.openForms ??= db
+    .collection("forms")
+    .where("status", "in", ["open", "scheduled"])
+    .get()
+    .then((s) => s.docs.filter((d) => formState(d.data() as FormDoc) === "open"));
+  const audienceEmp = {
+    uid,
+    workLocationUuid: emp.workLocation?.uuid || undefined,
+    departmentUuid: emp.department?.uuid || undefined,
+    employmentStatus: emp.employmentStatus || undefined,
+  };
+  const mine = (await ctx.openForms).filter((d) => {
+    const form = d.data() as FormDoc;
+    return isInAudience(form.audienceKeys, audienceEmp, form.audienceExcludedUids);
+  });
+  if (mine.length === 0) return 0;
+  const responses = await db.getAll(...mine.map((d) => d.ref.collection("responses").doc(uid)));
+  return responses.filter((r) => !r.data()?.submittedAt).length;
+}
+
+async function computeBadgeCount(
+  db: FirebaseFirestore.Firestore,
+  empDoc: FirebaseFirestore.DocumentSnapshot,
+  ctx: BadgeContext,
+): Promise<number> {
+  const emp = empDoc.data() ?? {};
+  const [approvals, forms] = await Promise.all([
+    countPendingApprovals(db, empDoc.id, emp, ctx),
+    countOpenUnansweredForms(db, empDoc.id, emp, ctx),
+  ]);
+  return approvals + forms;
+}
+
+// payload ຕໍ່ຄົນ ທີ່ມີ badgeCount. ນັບບໍ່ໄດ້ → ສົ່ງໂດຍບໍ່ມີ badgeCount (sw.js ບໍ່ແຕະເລກເກົ່າ)
+function payloadWithBadge(
+  base: Record<string, unknown>,
+  tag: string,
+): (empDoc: FirebaseFirestore.DocumentSnapshot) => Promise<string> {
+  const db = admin.firestore();
+  const ctx: BadgeContext = {};
+  return async (empDoc) => {
+    try {
+      const badgeCount = await computeBadgeCount(db, empDoc, ctx);
+      return JSON.stringify({ ...base, badgeCount });
+    } catch (err) {
+      console.warn(`[${tag}]: badge count failed for ${empDoc.id}`, err);
+      return JSON.stringify(base);
+    }
+  };
 }
 
 // Role resolution used to live here as resolveApproversForFlag. It now sits
@@ -848,13 +993,13 @@ export const notifyNewLeaveRequest = onDocumentCreated(
 
     if (approverDocs.length === 0) return;
 
-    const payload = JSON.stringify({
+    const payload = payloadWithBadge({
       title: "🔔 ມີໃບລາພັກໃໝ່!",
       body: `ພະນັກງານ: ${leave.leaveUserName || "ບໍ່ມີຊື່"} ສົ່ງຄຳຂໍລາພັກ`,
       icon: "/apple-icon.png",
       badge: "/SSMI.svg",
       url: "/dashboard/approv",
-    });
+    }, "leave-new");
 
     const notified = await sendPushToEmployeeDocs(approverDocs, payload, "leave-new");
     console.log(
@@ -1034,13 +1179,13 @@ export const notifyNewOffsiteRequest = onDocumentCreated(
 
     if (approverDocs.length === 0) return;
 
-    const payload = JSON.stringify({
+    const payload = payloadWithBadge({
       title: "🚗 ມີຄຳຂໍອອກນອກສະຖານທີ່ໃໝ່!",
       body: `ພະນັກງານ: ${work.createdBy || "ບໍ່ມີຊື່"} — ${work.subject || "ບໍ່ລະບຸ"}`,
       icon: "/apple-icon.png",
       badge: "/SSMI.svg",
       url: "/dashboard/approv?tab=offsite",
-    });
+    }, "offsite-new");
 
     const notified = await sendPushToEmployeeDocs(approverDocs, payload, "offsite-new");
     console.log(
@@ -1571,6 +1716,27 @@ async function assertDeviceNotUsedByOtherAccount(
   }
 }
 
+const ALREADY_CHECKED_IN_MESSAGE = "ທ່ານ Check-In ມື້ນີ້ແລ້ວ";
+
+// ອອກວຽກນອກ check-in/out ໄດ້ສະເພາະຄົນທີ່ມີຊື່ໃນຄຳຂໍ workOutside ທີ່ອະນຸມັດຄົບແລ້ວ
+// ແລະ ກວມມື້ນີ້ (ຍົກເວັ້ນ overtime ເຊິ່ງມີ attendanceOT ຂອງມັນເອງ)
+async function assertHasTodayOffsiteRequest(uid: string, isoDate: string): Promise<void> {
+  const col = admin.firestore().collection("workOutside");
+  const [byIds, byUids, byCreator] = await Promise.all([
+    col.where("participantIds", "array-contains", uid).get(),
+    col.where("participantUids", "array-contains", uid).get(),
+    col.where("createdByUid", "==", uid).get(),
+  ]);
+  const requests = [...byIds.docs, ...byUids.docs, ...byCreator.docs].map(
+    (d) => d.data() as OffsiteRequestLike,
+  );
+  if (!pickTodayOffsiteRequest(requests, uid, isoDate)) {
+    throw new HttpsError("failed-precondition", NO_OFFSITE_REQUEST_MESSAGE, {
+      code: NO_OFFSITE_REQUEST_CODE,
+    });
+  }
+}
+
 export const recordCheckIn = onCall(
   // NOT enforced yet — see logAppCheckShadow. Flip to `enforceAppCheck: true` once
   // Cloud Logging shows consistent coverage (client scaffold: lib/firebase.ts).
@@ -1590,6 +1756,21 @@ export const recordCheckIn = onCall(
     // ເວລາຈາກ server — client ບໍ່ສາມາດປ່ຽນເວລາ check-in ຫຼື status ໄດ້
     const { date, isoDate, checkTime } = getVientianeParts();
     const [hourStr, minuteStr] = checkTime.split(":");
+
+    // Check-in ໄດ້ຄັ້ງດຽວຕໍ່ມື້ — ການເອີ້ນຊ້ຳ (ກົດຊ້ຳ, ອີກແທັບ/ອຸປະກອນ, ກົດຕອນ history
+    // ຍັງໂຫຼດບໍ່ແລ້ວ) ເຄີຍຂຽນທັບ checkInTime/status ເດີມ (08:15 → 08:16, ຫຼື → not_check_in)
+    const attendanceId = `${data.userUuid}_${date}`;
+    const attendanceRef = admin
+      .firestore()
+      .collection("attendance")
+      .doc(attendanceId);
+    if ((await attendanceRef.get()).data()?.checkInTime) {
+      throw new HttpsError("already-exists", ALREADY_CHECKED_IN_MESSAGE);
+    }
+
+    if (data.isOffsite) {
+      await assertHasTodayOffsiteRequest(data.userUuid, isoDate);
+    }
 
     // ກວດ leave — ຖ້າລາພັກທັງໝົດ ໃຫ້ block; ຖ້າລາພັກເຄິ່ງເຊົ້າ ໃຊ້ threshold ຊ້ານານຂຶ້ນ
     const dayLeaveStatus = await getDayLeaveStatus(data.userUuid, isoDate);
@@ -1710,12 +1891,13 @@ export const recordCheckIn = onCall(
       priorLocationPoint,
     );
 
-    const attendanceId = `${data.userUuid}_${date}`;
-    await admin
-      .firestore()
-      .collection("attendance")
-      .doc(attendanceId)
-      .set(
+    // ກວດຊ້ຳໃນ transaction — ສອງ request ທີ່ຜ່ານການກວດຂ້າງເທິງພ້ອມກັນ ຈະມີອັນດຽວທີ່ຂຽນໄດ້
+    await admin.firestore().runTransaction(async (tx) => {
+      if ((await tx.get(attendanceRef)).data()?.checkInTime) {
+        throw new HttpsError("already-exists", ALREADY_CHECKED_IN_MESSAGE);
+      }
+      tx.set(
+        attendanceRef,
         {
           _id: attendanceId,
           uid: data.userUuid,
@@ -1765,6 +1947,7 @@ export const recordCheckIn = onCall(
         },
         { merge: true },
       );
+    });
 
     if (locationFlags.length > 0) {
       await logLocationFlagAudit({
@@ -1826,6 +2009,10 @@ export const recordCheckOut = onCall(
       .collection("attendance")
       .doc(attendanceId);
     const existingData = (await attendanceRef.get()).data();
+
+    if (existingData?.isOffsite === true) {
+      await assertHasTodayOffsiteRequest(data.userUuid, isoDate);
+    }
 
     // ອ່ານ role / ລາພັກ / ນະໂຍບາຍພິເສດ ສະເພາະເມື່ອກ່ອນເວລາເລີກທີ່ຊ້າສຸດຂອງທຸກກໍລະນີ — ຫຼັງນັ້ນ
     // ທຸກຄົນອອກຕາມເວລາ (leaveFrom ຂອງນະໂຍບາຍມີແຕ່ເລື່ອນເວລາເລີກໃຫ້ໄວຂຶ້ນ)
@@ -2459,7 +2646,9 @@ function buildResponse(params: {
   const scope = visited ?? sections;
 
   const answers =
-    mode === "salvage" ? salvageAnswers(scope, raw) : validateAnswers(scope, rawAnswers, { partial: mode === "partial" });
+    mode === "salvage"
+      ? salvageAnswers(scope, raw, caller.uid)
+      : validateAnswers(scope, rawAnswers, { partial: mode === "partial", voterUid: caller.uid });
   const score = isQuizForm(form) ? gradeAnswers(scope, answers, params.answerKey) : null;
   const now = new Date().toISOString();
   const emp = caller.data;
@@ -2895,13 +3084,13 @@ export const notifyFormOpened = onDocumentWritten(
     });
     if (audienceDocs.length === 0) return;
 
-    const payload = JSON.stringify({
+    const payload = payloadWithBadge({
       title: isQuizForm(after) ? "📝 ມີແບບທົດສອບໃໝ່!" : "📋 ມີແບບສອບຖາມໃໝ່!",
       body: after.title || "ກະລຸນາເຂົ້າໄປຕອບແບບຟອມ",
       icon: "/apple-icon.png",
       badge: "/SSMI.svg",
       url: `/dashboard/forms/fill?id=${event.params.formId}`,
-    });
+    }, "form-open");
     const notified = await sendPushToEmployeeDocs(audienceDocs, payload, "form-open");
     console.log(
       `[form-open]: notified ${notified}/${audienceDocs.length} employees for ${event.params.formId}`,
@@ -3025,3 +3214,6 @@ async function submitDraftFor(formRef: admin.firestore.DocumentReference, uid: s
     return true;
   });
 }
+
+// SSMI Stock (portal) — see stock.ts
+export * from "./stock";

@@ -17,7 +17,18 @@ export type FormQuestionType =
   | "radio"
   | "checkbox"
   | "dropdown"
-  | "rating";
+  | "rating"
+  | "employeeVote";
+
+// ໂຫວດພະນັກງານດີເດັນ — admin ຄິດລາຍຊື່ຜູ້ຖືກໂຫວດ (snapshot) ຕອນບັນທຶກຟອມ (withVoteCandidates ໃນ admin
+// services/forms.ts — ແກ້ໃຫ້ກົງກັນ). ຄຳຕອບ = uid ຂອງຜູ້ຖືກໂຫວດ 1 ຄົນ; ໂຫວດຕົນເອງບໍ່ໄດ້
+export type VoteCandidate = {
+  uid: string;
+  name: string;
+  department: string;
+  jobTitle: string;
+  photo?: string;
+};
 
 // goTo: ຕອບຕົວເລືອກນີ້ → ໄປ section ໃດ (ໃຊ້ເມື່ອ question.branching) — ເບິ່ງ nextSectionIndex
 export type FormOption = { id: string; label: string; goTo?: string };
@@ -34,6 +45,8 @@ export type FormQuestion = {
   source?: { bankId: string; questionId: string };
   // ໄປ section ຕາມຄຳຕອບ (ເລືອກຕອບ/Dropdown ເທົ່ານັ້ນ, ໄດ້ 1 ຂໍ້ຕໍ່ section)
   branching?: boolean;
+  // employeeVote ເທົ່ານັ້ນ
+  candidates?: VoteCandidate[];
 };
 
 export type FormSection = {
@@ -45,7 +58,20 @@ export type FormSection = {
   next?: string;
 };
 
-export type FormAnswer = string | string[] | number;
+// VoteAnswer: ໂຫວດພະນັກງານດີເດັນ — uid ຜູ້ຖືກໂຫວດ + ເຫດຜົນ (ບັງຄັບເມື່ອຄຳຖາມ required)
+export type VoteAnswer = { uid: string; reason: string };
+export type FormAnswer = string | string[] | number | VoteAnswer;
+
+export const VOTE_REASON_MAX = 1000;
+
+// ຄຳຕອບໂຫວດເກົ່າ (ກ່ອນມີເຫດຜົນ) ເກັບເປັນ uid string — ອ່ານເປັນ VoteAnswer ທີ່ບໍ່ມີເຫດຜົນ
+export function toVoteAnswer(value: unknown): VoteAnswer | null {
+  if (typeof value === "string") return value ? { uid: value, reason: "" } : null;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const v = value as Record<string, unknown>;
+  if (typeof v.uid !== "string" || (v.reason != null && typeof v.reason !== "string")) return null;
+  return { uid: v.uid, reason: typeof v.reason === "string" ? v.reason : "" };
+}
 export type FormAnswers = Record<string, FormAnswer>;
 
 export type AudienceEmployee = {
@@ -344,10 +370,11 @@ export function visitedSections(sections: FormSection[], answers: FormAnswers): 
 
 // ຄືນຄຳຕອບທີ່ສະອາດແລ້ວ (ຕັດ id ທີ່ບໍ່ມີໃນຟອມ ແລະ ຄຳຕອບຫວ່າງອອກ) ຫຼື throw invalid-argument.
 // partial: ໝົດເວລາຕອບ (ຈັບເວລາ) — ບໍ່ບັງຄັບຂໍ້ required ແຕ່ຍັງກວດຮູບແບບຄຳຕອບ
+// voterUid: ຜູ້ຕອບ — ໂຫວດພະນັກງານດີເດັນ ໂຫວດຕົນເອງບໍ່ໄດ້
 export function validateAnswers(
   sections: FormSection[],
   raw: unknown,
-  options: { partial?: boolean } = {},
+  options: { partial?: boolean; voterUid?: string } = {},
 ): FormAnswers {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw new HttpsError("invalid-argument", "ຮູບແບບຄຳຕອບບໍ່ຖືກຕ້ອງ");
@@ -385,6 +412,21 @@ export function validateAnswers(
         if (picked.length > 0) clean = picked as string[];
         break;
       }
+      case "employeeVote": {
+        if (value == null || value === "") break;
+        const vote = toVoteAnswer(value);
+        if (!vote) invalid(q, "ຮູບແບບຄຳຕອບບໍ່ຖືກຕ້ອງ");
+        const reason = vote.reason.trim();
+        // ບໍ່ໄດ້ເລືອກຜູ້ຖືກໂຫວດ = ບໍ່ໄດ້ຕອບ (ເຫດຜົນຢ່າງດຽວບໍ່ນັບ)
+        if (!vote.uid) break;
+        if (!(q.candidates ?? []).some((c) => c.uid === vote.uid)) invalid(q, "ຜູ້ຖືກໂຫວດບໍ່ຖືກຕ້ອງ");
+        if (options.voterUid && vote.uid === options.voterUid) invalid(q, "ໂຫວດຕົນເອງບໍ່ໄດ້");
+        if (reason.length > VOTE_REASON_MAX) invalid(q, `ເຫດຜົນຍາວເກີນ ${VOTE_REASON_MAX} ຕົວອັກສອນ`);
+        // ຄຳຖາມບັງຄັບຕອບ → ຕ້ອງມີເຫດຜົນນຳ
+        if (q.required && !reason && !options.partial) invalid(q, "ກະລຸນາໃສ່ເຫດຜົນທີ່ເລືອກ");
+        clean = { uid: vote.uid, reason };
+        break;
+      }
       case "rating": {
         if (value == null || value === "") break;
         const max = q.ratingMax ?? DEFAULT_RATING_MAX;
@@ -408,14 +450,14 @@ export function validateAnswers(
 
 // ຮ່າງຄຳຕອບທີ່ portal ຂຽນເອງ (drafts/{uid}) — ບໍ່ເຊື່ອຮູບແບບ: ກວດເທື່ອລະຂໍ້, ຂໍ້ທີ່ຜິດຮູບແບບຖືກຕັດອອກ
 // ແທນທີ່ຈະປະຕິເສດທັງຊຸດ (ຂໍ້ບັງຄັບທີ່ບໍ່ໄດ້ຕອບ ບໍ່ບັງຄັບ). ໃຊ້ຕອນ cron ສົ່ງແທນຄົນທີ່ໝົດເວລາ
-export function salvageAnswers(sections: FormSection[], raw: unknown): FormAnswers {
+export function salvageAnswers(sections: FormSection[], raw: unknown, voterUid?: string): FormAnswers {
   const input = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
   const result: FormAnswers = {};
   for (const q of questionsOf(sections)) {
     try {
       Object.assign(
         result,
-        validateAnswers([{ id: "_", title: "", questions: [q] }], { [q.id]: input[q.id] }, { partial: true }),
+        validateAnswers([{ id: "_", title: "", questions: [q] }], { [q.id]: input[q.id] }, { partial: true, voterUid }),
       );
     } catch {
       // ຂໍ້ນີ້ຮູບແບບຜິດ — ຂ້າມ
