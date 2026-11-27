@@ -12,19 +12,15 @@ function isOnRequest(r, uid) {
     var _a;
     return !!((_a = r.teammate) === null || _a === void 0 ? void 0 : _a.some((t) => (t === null || t === void 0 ? void 0 : t.uid) === uid));
 }
-// A fully-approved offsite request (any type except overtime, which has its own
+// An approved offsite request (any type except overtime, which has its own
 // attendanceOT flow) that covers `isoDate` and lists `uid` in teammate, or null.
 function pickTodayOffsiteRequest(requests, uid, isoDate) {
     var _a;
-    return ((_a = requests.find((r) => {
-        var _a;
-        return r.formType !== "overtime" &&
-            r.status === "approved" &&
-            ((_a = r.approvals) !== null && _a !== void 0 ? _a : []).every((a) => (a === null || a === void 0 ? void 0 : a.decision) === "approved") &&
-            !!r.startDate &&
-            r.startDate <= isoDate &&
-            isoDate <= (r.endDate || r.startDate) &&
-            isOnRequest(r, uid);
-    })) !== null && _a !== void 0 ? _a : null);
+    return ((_a = requests.find((r) => r.formType !== "overtime" &&
+        r.status === "approved" &&
+        !!r.startDate &&
+        r.startDate <= isoDate &&
+        isoDate <= (r.endDate || r.startDate) &&
+        isOnRequest(r, uid))) !== null && _a !== void 0 ? _a : null);
 }
 //# sourceMappingURL=offsite-today.js.map

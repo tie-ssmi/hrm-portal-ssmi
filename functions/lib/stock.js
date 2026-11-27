@@ -64,8 +64,8 @@ const REGION = "asia-southeast1";
 const TZ = "Asia/Vientiane";
 /** The React portal (Vite dev server + hosting). */
 const STOCK_CORS = [
-    "http://localhost:5173",
-    "http://127.0.0.1:5173",
+    // Any local dev port (Vite moves to 5174, 5175… when 5173 is taken).
+    /^http:\/\/(localhost|127\.0\.0\.1):\d+$/,
     /^https:\/\/.*\.web\.app$/,
     /^https:\/\/.*\.firebaseapp\.com$/,
     /^https:\/\/([a-z0-9-]+\.)*ssmilaos\.com$/,

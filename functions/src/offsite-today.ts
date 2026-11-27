@@ -23,7 +23,7 @@ function isOnRequest(r: OffsiteRequestLike, uid: string): boolean {
   return !!r.teammate?.some((t) => t?.uid === uid);
 }
 
-// A fully-approved offsite request (any type except overtime, which has its own
+// An approved offsite request (any type except overtime, which has its own
 // attendanceOT flow) that covers `isoDate` and lists `uid` in teammate, or null.
 export function pickTodayOffsiteRequest<T extends OffsiteRequestLike>(
   requests: T[],
@@ -35,7 +35,6 @@ export function pickTodayOffsiteRequest<T extends OffsiteRequestLike>(
       (r) =>
         r.formType !== "overtime" &&
         r.status === "approved" &&
-        (r.approvals ?? []).every((a) => a?.decision === "approved") &&
         !!r.startDate &&
         r.startDate <= isoDate &&
         isoDate <= (r.endDate || r.startDate) &&
