@@ -58,6 +58,9 @@ export interface TeammateEntry {
   position: string
   remark: string
   photoUrl?: string
+  // Stored since 2026-12-01 for the honorific (ທ່ານ / ທ່ານ ນາງ); older docs
+  // lack it and the UI looks it up by uid (useEmployeeGenders).
+  gender?: string
 }
 
 export interface ScheduleTimelineEntry {
@@ -120,6 +123,12 @@ export interface WorkOutsideRecord {
   updatedAt: string
   updatedBy: string
   docLink?: string | null
+  // Set by a department head's edit (saveOffsiteApproverEdit). Names the
+  // workOutsideEditHistory entry written in the same transaction — firestore.rules
+  // require it, so no head edit goes unrecorded.
+  updatedByUid?: string
+  lastEditHistoryId?: string
+  editCount?: number
 
   // ── Per-type fields. All optional so pre-4-type docs still type-check. ──
   formType?: FormType
@@ -145,6 +154,28 @@ export interface WorkOutsideRecord {
 
 export type OffsiteRequestDoc = WorkOutsideRecord & { id: string }
 
+// One department-head edit — top-level collection workOutsideEditHistory/{id}
+// (not a subcollection: workOutside/{id}/{any} is writable by any approver).
+// Immutable once written.
+export interface OffsiteEditChange {
+  field: string
+  label: string
+  before: string | null
+  after: string | null
+}
+
+export interface OffsiteEditHistoryEntry {
+  id: string
+  requestId: string
+  requestNo?: string
+  participantIds: string[]
+  editedByUid: string
+  editedByName: string
+  editedAt: string
+  editReason: string
+  changes: OffsiteEditChange[]
+}
+
 export interface WorkLocationDoc {
   uuid: string
   code: string
@@ -168,4 +199,5 @@ export interface EmployeeDoc {
   status?: string
   profileImage?: string
   photo3x4Url?: string
+  gender?: string
 }

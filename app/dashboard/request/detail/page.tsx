@@ -31,7 +31,8 @@ import { doc, getDoc } from "firebase/firestore";
 
 // ** config / utils / types / hooks
 import { db } from "@/lib/firebase";
-import { formatDateRange } from "@/lib/format";
+import { formatDateRange, withLaoHonorific } from "@/lib/format";
+import { useEmployeeGenders } from "@/hooks/use-employee-genders";
 import type { OffsiteRequestDoc } from "@/types/workOutside";
 
 function InfoRow({
@@ -90,6 +91,10 @@ export default function OffsiteRequestDetailPage() {
     },
     enabled: !!id,
   });
+
+  const teammateGenders = useEmployeeGenders(
+    (record?.teammate ?? []).filter((t) => !t.gender).map((t) => t.uid),
+  );
 
   function goBack() {
     router.push("/dashboard/request?tab=offsite");
@@ -229,7 +234,12 @@ export default function OffsiteRequestDetailPage() {
                   key={t.uid}
                   className="flex items-center justify-between text-sm"
                 >
-                  <span>{t.fullNameLo || t.fullNameEn}</span>
+                  <span>
+                    {withLaoHonorific(
+                      t.fullNameLo || t.fullNameEn,
+                      t.gender ?? teammateGenders[t.uid],
+                    )}
+                  </span>
                   <span className="text-muted-foreground text-xs">
                     {t.position}
                   </span>

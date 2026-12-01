@@ -1,5 +1,5 @@
 // api.ts
-import { collection, getDocs, query, where, type Query, type DocumentData } from "firebase/firestore"
+import { collection, doc, getDoc, getDocs, query, where, type Query, type DocumentData } from "firebase/firestore"
 import { db } from "../lib/firebase"
 import type{ Employee } from "../types/employee"
 
@@ -39,4 +39,13 @@ export const getEmployees = async (filters?: GetEmployeesFilters): Promise<Emplo
     if (filters?.excludeUid && employee.uid === filters.excludeUid) return false
     return true
   })
+}
+
+// Just the gender of one employee — for the honorific (ທ່ານ / ທ່ານ ນາງ) on
+// records saved before they stored it (e.g. older workOutside teammates).
+export async function fetchEmployeeGender(uid: string): Promise<string | null> {
+  if (!uid) return null
+  const snap = await getDoc(doc(db, "employees", uid))
+  const gender = snap.exists() ? snap.data().gender : null
+  return typeof gender === "string" && gender ? gender : null
 }

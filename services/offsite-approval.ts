@@ -21,25 +21,43 @@ export function hasNoOffsiteDecisionYet(
   return (approvals ?? []).every((a) => !a || a.decision === 'pending')
 }
 
-// The department head who approved may still edit the request while it is
-// pending and neither hr nor manager has decided. Identified by
-// reviewedByUid, so approvals recorded before that field existed never match.
-export function canApproverEditOffsite(
-  record: {
-    status?: string
-    approvals?: ReadonlyArray<{ role?: string; decision?: string; reviewedByUid?: string } | null>
-  },
-  uid: string,
-): boolean {
-  if (!uid || record.status !== 'pending') return false
-  const approvals = (record.approvals ?? []).filter(
-    (a): a is { role?: string; decision?: string; reviewedByUid?: string } => !!a,
-  )
-  const head = approvals.find((a) => a.role === 'departmentHead')
-  if (!head || head.decision !== 'approved' || head.reviewedByUid !== uid) return false
-  return approvals
-    .filter((a) => a.role !== 'departmentHead')
-    .every((a) => a.decision === 'pending')
+// A department head in scope may edit the request while it is pending and
+// neither hr nor manager has decided — before or after the head's own slot is
+// approved. Once HR (or manager) decides, the request is locked for the head.
+// Mirrored in firestore.rules (isOffsiteApproverEdit) — keep the two in step.
+export type OffsiteEditBlock = OffsiteApprovalBlock | 'not_pending' | 'no_slot' | 'hr_decided'
+
+export const OFFSITE_EDIT_BLOCK_MESSAGE: Record<OffsiteEditBlock, string> = {
+  own_request: 'ທ່ານບໍ່ສາມາດແກ້ໄຂຄຳຂໍຂອງຕົນເອງຈາກໜ້ານີ້ໄດ້',
+  participant: 'ທ່ານເປັນສະມາຊິກທີມໃນຄຳຂໍນີ້ ຈຶ່ງແກ້ໄຂບໍ່ໄດ້',
+  out_of_scope: 'ຄຳຂໍນີ້ຢູ່ນອກຂອບເຂດຂອງທ່ານ',
+  not_pending: 'ຄຳຂໍນີ້ບໍ່ຢູ່ໃນສະຖານະລໍຖ້າອະນຸມັດ ຈຶ່ງແກ້ໄຂບໍ່ໄດ້',
+  no_slot: 'ບໍ່ພົບຂັ້ນຕອນຫົວໜ້າພະແນກໃນຄຳຂໍນີ້',
+  hr_decided: 'HR ດຳເນີນການແລ້ວ ຈຶ່ງແກ້ໄຂບໍ່ໄດ້',
+}
+
+type EditableRecord = OffsiteScopeSource & {
+  status?: string
+  approvals?: ReadonlyArray<{ role?: string; decision?: string } | null>
+}
+
+export function getOffsiteEditBlock(
+  record: EditableRecord,
+  approver: OffsiteApprover,
+): OffsiteEditBlock | null {
+  const scopeBlock = getOffsiteApprovalBlock(record, approver)
+  if (scopeBlock) return scopeBlock
+  if (record.status !== 'pending') return 'not_pending'
+  // Index matters: firestore.rules address slots by position (0 head, 1 hr, 2 manager).
+  const head = record.approvals?.[0]
+  if (!head || head.role !== 'departmentHead') return 'no_slot'
+  const others = (record.approvals ?? []).slice(1)
+  if (others.some((a) => !!a && a.decision !== 'pending')) return 'hr_decided'
+  return null
+}
+
+export function canApproverEditOffsite(record: EditableRecord, approver: OffsiteApprover): boolean {
+  return getOffsiteEditBlock(record, approver) === null
 }
 
 // Overall status from the approval slots. Null entries (admin padding) are

@@ -1,17 +1,25 @@
 // ** third party
-import { collection, doc, getDocs, query, runTransaction, where, type DocumentData } from 'firebase/firestore'
+import { collection, deleteField, doc, getDocs, query, runTransaction, where, type DocumentData } from 'firebase/firestore'
 
 // ** config / utils / types / hooks
 import { db } from '@/lib/firebase'
 import { getVientianeIsoDate } from '@/lib/server-time'
-import type { OffsiteRequestDoc, WorkOutsideRecord } from '@/types/workOutside'
+import type {
+  OffsiteEditChange,
+  OffsiteEditHistoryEntry,
+  OffsiteRequestDoc,
+  WorkOutsideRecord,
+} from '@/types/workOutside'
 
 // ** services
 import { logAudit } from '@/services/audit-log'
 import { pickTodayOffsiteRequest } from '@/lib/offsite-today'
 import {
   getOffsiteApprovalBlock,
+  getOffsiteEditBlock,
+  OFFSITE_EDIT_BLOCK_MESSAGE,
   OffsiteApprovalError,
+  type OffsiteEditBlock,
   resolveOffsiteStatus,
   type OffsiteApprover,
 } from '@/services/offsite-approval'
@@ -183,6 +191,219 @@ export async function updateOffsiteApproval(params: {
     })
     throw error
   }
+}
+
+// ─── Department-head edit + history ──────────────────────────────────────────
+
+export class OffsiteEditError extends Error {
+  readonly code: OffsiteEditBlock | 'not_found' | 'no_changes'
+
+  constructor(code: OffsiteEditBlock | 'not_found' | 'no_changes') {
+    super(`Offsite edit refused: ${code}`)
+    this.name = 'OffsiteEditError'
+    this.code = code
+  }
+}
+
+export function offsiteEditErrorMessage(error: unknown): string {
+  if (error instanceof OffsiteEditError) {
+    if (error.code === 'not_found') return 'ບໍ່ພົບຄຳຂໍນີ້'
+    if (error.code === 'no_changes') return 'ບໍ່ມີຂໍ້ມູນທີ່ປ່ຽນແປງ'
+    return OFFSITE_EDIT_BLOCK_MESSAGE[error.code]
+  }
+  return 'ບັນທຶກການແກ້ໄຂບໍ່ສຳເລັດ ກະລຸນາລອງໃໝ່'
+}
+
+const EDIT_FIELD_LABEL: Record<string, string> = {
+  formType: 'ປະເພດຟອມ',
+  activityType: 'ປະເພດກິດຈະກຳ',
+  subject: 'ຫົວຂໍ້',
+  startDate: 'ວັນເລີ່ມ',
+  endDate: 'ວັນສິ້ນສຸດ',
+  durationDays: 'ຈຳນວນວັນ',
+  teammate: 'ສະມາຊິກທີມ',
+  location: 'ສະຖານທີ່',
+  details: 'ລາຍລະອຽດ',
+  customerName: 'ລູກຄ້າ',
+  startTime: 'ເວລາເລີ່ມ',
+  endTime: 'ເວລາສິ້ນສຸດ',
+  totalHours: 'ຈຳນວນຊົ່ວໂມງ',
+  estimatedCost: 'ຄ່າໃຊ້ຈ່າຍ',
+  costItems: 'ລາຍການຄ່າໃຊ້ຈ່າຍ',
+  organizer: 'ຜູ້ຈັດ',
+  registrationDeadline: 'ກຳນົດລົງທະບຽນ',
+  coordinators: 'ຜູ້ປະສານງານ',
+  notes: 'ໝາຍເຫດ',
+  docLink: 'ເອກະສານແນບ',
+  requiredApprovers: 'ຂັ້ນຕອນອະນຸມັດ',
+}
+
+// Bookkeeping fields that change on every save or only mirror another field —
+// not worth a history line.
+const EDIT_FIELD_SKIP = new Set([
+  'updatedAt', 'updatedBy', 'updatedByUid', 'lastEditHistoryId', 'editCount',
+  'participantIds', 'participantUids', 'participantCount', 'teammateTitle',
+  'monthKey', 'approvals', 'costTotals', 'exchangeRate', 'documentChecklist',
+])
+
+function stableStringify(value: unknown): string {
+  if (value === undefined) return 'null'
+  if (value === null || typeof value !== 'object') return JSON.stringify(value)
+  if (Array.isArray(value)) return `[${value.map(stableStringify).join(',')}]`
+  const obj = value as Record<string, unknown>
+  return `{${Object.keys(obj)
+    .filter((k) => obj[k] !== undefined)
+    .sort()
+    .map((k) => `${JSON.stringify(k)}:${stableStringify(obj[k])}`)
+    .join(',')}}`
+}
+
+// Human-readable value for the history list. Teammates → names; other arrays /
+// objects → compact JSON, capped so one entry can't bloat the doc.
+function describeValue(field: string, value: unknown): string | null {
+  if (value === undefined || value === null || value === '') return null
+  if (field === 'teammate' && Array.isArray(value)) {
+    return value.map((t) => (t as { fullNameLo?: string; fullNameEn?: string })?.fullNameLo || (t as { fullNameEn?: string })?.fullNameEn || '?').join(', ')
+  }
+  if (field === 'activityType' && typeof value === 'object') {
+    const a = value as { code?: string; name?: string }
+    return [a.code, a.name].filter(Boolean).join(' — ')
+  }
+  if (Array.isArray(value) && value.every((v) => typeof v !== 'object')) return value.join(', ')
+  const text = typeof value === 'object' ? stableStringify(value) : String(value)
+  return text.length > 500 ? `${text.slice(0, 500)}…` : text
+}
+
+// Save a department head's edit. Everything is re-checked against the LIVE doc
+// inside the transaction (HR may have decided since the form opened), and the
+// history entry is written in the same transaction — firestore.rules refuse a
+// head edit whose lastEditHistoryId doesn't name a new entry.
+//
+// `nextApprovers`: the new chain when a type switch changed it, else null. The
+// rebuilt approvals keep every decision of a role the new chain still has
+// (the head's), taken from the live doc, not the form's copy.
+export async function saveOffsiteApproverEdit(params: {
+  requestId: string
+  approver: OffsiteApprover
+  payload: Record<string, unknown>
+  removedKeys: string[]
+  nextApprovers: string[] | null
+  editReason: string
+  editorName: string
+  actorRoleUuid?: string
+  actorRoleName?: string
+  workLocation?: { code?: string; nameLo?: string; uuid?: string }
+}): Promise<void> {
+  const {
+    requestId, approver, payload, removedKeys, nextApprovers, editReason, editorName,
+    actorRoleUuid, actorRoleName, workLocation,
+  } = params
+  const ref = doc(db, 'workOutside', requestId)
+  const historyRef = doc(collection(db, 'workOutsideEditHistory'))
+
+  try {
+    const result = await runTransaction(db, async (tx) => {
+      const snap = await tx.get(ref)
+      if (!snap.exists()) throw new OffsiteEditError('not_found')
+      const data = snap.data() as WorkOutsideRecord
+      const live = data as unknown as Record<string, unknown>
+
+      const block = getOffsiteEditBlock(data, approver)
+      if (block) throw new OffsiteEditError(block)
+
+      const update: Record<string, unknown> = { ...payload }
+      if (nextApprovers) {
+        update.requiredApprovers = nextApprovers
+        update.approvals = nextApprovers.map((role) => {
+          const kept = (data.approvals ?? []).find((a) => a?.role === role)
+          return kept ?? { role, decision: 'pending' }
+        })
+      }
+
+      const changes: OffsiteEditChange[] = [
+        ...Object.keys(update),
+        ...removedKeys.filter((k) => live[k] !== undefined),
+      ]
+        .filter((key) => !EDIT_FIELD_SKIP.has(key))
+        .filter((key) => stableStringify(live[key]) !== stableStringify(update[key]))
+        .map((key) => ({
+          field: key,
+          label: EDIT_FIELD_LABEL[key] ?? key,
+          before: describeValue(key, live[key]),
+          after: describeValue(key, update[key]),
+        }))
+      if (changes.length === 0) throw new OffsiteEditError('no_changes')
+
+      const now = new Date().toISOString()
+      tx.set(historyRef, {
+        requestId,
+        requestNo: data.requestNo ?? null,
+        // Lets the requester and teammates read their own request's history.
+        participantIds: data.participantIds ?? [],
+        editedByUid: approver.uid,
+        editedByName: editorName,
+        editedAt: now,
+        editReason,
+        changes,
+      })
+      tx.update(ref, {
+        ...update,
+        ...Object.fromEntries(removedKeys.map((k) => [k, deleteField()])),
+        updatedAt: now,
+        updatedBy: editorName,
+        updatedByUid: approver.uid,
+        lastEditHistoryId: historyRef.id,
+        editCount: ((live.editCount as number | undefined) ?? 0) + 1,
+      })
+
+      return {
+        changes,
+        targetName: data.requester?.fullNameLo || data.requester?.fullNameEn,
+      }
+    })
+
+    await logAudit({
+      action: 'offsite.request.approverEdit',
+      actorUid: approver.uid,
+      actorName: editorName,
+      actorRoleUuid: actorRoleUuid ?? '',
+      actorRoleName,
+      workLocation,
+      targetType: 'workOutside',
+      targetId: requestId,
+      targetName: result.targetName,
+      before: Object.fromEntries(result.changes.map((c) => [c.field, c.before])),
+      after: Object.fromEntries(result.changes.map((c) => [c.field, c.after])),
+      reason: editReason,
+      status: 'SUCCESS',
+    })
+  } catch (error) {
+    await logAudit({
+      action: 'offsite.request.approverEdit',
+      actorUid: approver.uid,
+      actorName: editorName,
+      actorRoleUuid: actorRoleUuid ?? '',
+      actorRoleName,
+      workLocation,
+      targetType: 'workOutside',
+      targetId: requestId,
+      reason: editReason,
+      status: 'FAILED',
+      errorMessage: error instanceof Error ? error.message : String(error),
+    })
+    throw error
+  }
+}
+
+export async function fetchOffsiteEditHistory(requestId: string): Promise<OffsiteEditHistoryEntry[]> {
+  if (!requestId) return []
+  // Sorted client-side: requestId == + orderBy would need a composite index.
+  const snap = await getDocs(
+    query(collection(db, 'workOutsideEditHistory'), where('requestId', '==', requestId)),
+  )
+  return snap.docs
+    .map((d) => ({ id: d.id, ...(d.data() as Omit<OffsiteEditHistoryEntry, 'id'>) }))
+    .sort((a, b) => b.editedAt.localeCompare(a.editedAt))
 }
 
 // The fully-approved offsite request covering `isoDate` that lists this user,

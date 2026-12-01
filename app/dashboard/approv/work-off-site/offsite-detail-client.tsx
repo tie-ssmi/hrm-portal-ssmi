@@ -17,6 +17,8 @@ import {
   ExternalLink,
   Pencil,
   FileText,
+  History,
+  Lock,
   Users,
   Wrench,
   ShieldUser,
@@ -57,20 +59,25 @@ import { toast } from "sonner";
 // ** config / utils / types / hooks
 import { db } from "@/lib/firebase";
 import { useAuth } from "@/lib/auth-context";
-import { formatDateRange, formatLaoDate } from "@/lib/format";
+import { formatDateRange, formatLaoDate, withLaoHonorific } from "@/lib/format";
+import { useEmployeeGenders } from "@/hooks/use-employee-genders";
 import type { OffsiteRequestDoc } from "@/types/workOutside";
 
 // ** services
 import { extractWorkLocationLog } from "@/services/audit-log";
 import {
-  canApproverEditOffsite,
   getOffsiteApprovalBlock,
+  getOffsiteEditBlock,
+  OFFSITE_EDIT_BLOCK_MESSAGE,
   OFFSITE_APPROVAL_BLOCK_MESSAGE,
   OffsiteApprovalError,
   offsiteApprovalErrorMessage,
   type OffsiteApprover,
 } from "@/services/offsite-approval";
-import { updateOffsiteApproval } from "@/services/workOutside";
+import {
+  fetchOffsiteEditHistory,
+  updateOffsiteApproval,
+} from "@/services/workOutside";
 
 // ─── Sub-components ───────────────────────────────────────────────────────────
 
@@ -168,6 +175,10 @@ export default function OffsiteDetailClient() {
     enabled: !!id,
   });
 
+  const teammateGenders = useEmployeeGenders(
+    (record?.teammate ?? []).filter((t) => !t.gender).map((t) => t.uid),
+  );
+
   const canApproveDept = user?.rolePermissions?.approveDepartment ?? false;
   const canApproveBranch = user?.rolePermissions?.approveBranch ?? false;
   // The portal fills the `departmentHead` slot ONLY, for both permissions —
@@ -205,8 +216,17 @@ export default function OffsiteDetailClient() {
   // the requester and anyone on the trip (see getOffsiteApprovalBlock).
   const approvalBlock = record ? getOffsiteApprovalBlock(record, approver) : null;
   const canAct = record?.status === "pending" && !!pendingSlot && !approvalBlock;
-  // ຜູ້ທີ່ກົດອະນຸມັດ ແກ້ໄຂໄດ້ ຕາບໃດທີ່ຍັງ pending ແລະ HR / manager ຍັງບໍ່ຕັດສິນ
-  const canEdit = !!record && canApproverEditOffsite(record, approver.uid);
+  // ຫົວໜ້າພະແນກ (ໃນຂອບເຂດ) ແກ້ໄຂໄດ້ ຕາບໃດທີ່ຍັງ pending ແລະ HR / manager ຍັງບໍ່ຕັດສິນ
+  // — ທັງກ່ອນ ແລະ ຫຼັງກົດອະນຸມັດ. HR ອະນຸມັດແລ້ວ → ແກ້ບໍ່ໄດ້ (getOffsiteEditBlock).
+  const isDeptHead = canApproveDept || canApproveBranch;
+  const editBlock = record && isDeptHead ? getOffsiteEditBlock(record, approver) : null;
+  const canEdit = !!record && isDeptHead && editBlock === null;
+
+  const { data: editHistory = [] } = useQuery({
+    queryKey: ["workOutside", id, "editHistory"],
+    queryFn: () => fetchOffsiteEditHistory(id ?? ""),
+    enabled: !!id && !!record,
+  });
 
   async function handleConfirm() {
     if (!action || !confirmed || !record) return;
@@ -453,7 +473,10 @@ export default function OffsiteDetailClient() {
                   >
                     <div className="min-w-0">
                       <p className="truncate text-sm font-medium">
-                        {tm.fullNameLo || tm.fullNameEn}
+                        {withLaoHonorific(
+                          tm.fullNameLo || tm.fullNameEn,
+                          tm.gender ?? teammateGenders[tm.uid],
+                        )}
                       </p>
                       <p className="text-muted-foreground text-xs">
                         {tm.jobTitle}
@@ -501,6 +524,59 @@ export default function OffsiteDetailClient() {
             <ShieldUser className="mt-0.5 h-4 w-4 shrink-0" />
             <span>{OFFSITE_APPROVAL_BLOCK_MESSAGE[approvalBlock]}</span>
           </div>
+        )}
+
+        {/* Edit locked: HR / manager already decided */}
+        {isDeptHead && editBlock === "hr_decided" && (
+          <div className="text-muted-foreground bg-muted/40 flex items-start gap-2 rounded-lg border p-3 text-sm">
+            <Lock className="mt-0.5 h-4 w-4 shrink-0" />
+            <span>{OFFSITE_EDIT_BLOCK_MESSAGE.hr_decided}</span>
+          </div>
+        )}
+
+        {/* Edit history (department-head edits) */}
+        {editHistory.length > 0 && (
+          <Card>
+            <CardHeader className="px-4 pt-4 pb-3">
+              <CardTitle className="flex items-center gap-2 text-sm font-semibold">
+                <History className="h-4 w-4" /> ປະຫວັດການແກ້ໄຂ ({editHistory.length})
+              </CardTitle>
+            </CardHeader>
+            <Separator />
+            <CardContent className="space-y-3 px-4 pt-4 pb-4">
+              {editHistory.map((entry) => (
+                <div key={entry.id} className="rounded-lg border p-3 text-sm">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-medium">{entry.editedByName}</span>
+                    <span className="text-muted-foreground text-xs">
+                      {new Date(entry.editedAt).toLocaleString("lo-LA", {
+                        day: "2-digit",
+                        month: "short",
+                        year: "numeric",
+                        hour: "2-digit",
+                        minute: "2-digit",
+                      })}
+                    </span>
+                  </div>
+                  {entry.editReason && (
+                    <p className="text-muted-foreground mt-1 text-xs">
+                      ເຫດຜົນ: {entry.editReason}
+                    </p>
+                  )}
+                  <ul className="mt-2 space-y-1">
+                    {(entry.changes ?? []).map((c) => (
+                      <li key={c.field} className="text-xs break-words">
+                        <span className="text-muted-foreground">{c.label}: </span>
+                        <span className="line-through opacity-60">{c.before ?? "-"}</span>
+                        {" → "}
+                        <span className="font-medium">{c.after ?? "-"}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ))}
+            </CardContent>
+          </Card>
         )}
 
         {/* Meta */}

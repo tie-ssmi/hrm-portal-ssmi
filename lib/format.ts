@@ -82,3 +82,18 @@ export function formatPolicyLimit(limitDay?: number, limitType?: string): string
   const typeMap: Record<string, string> = { time: 'ຄັ້ງ', week: 'ອາທິດ', month: 'ເດືອນ', year: 'ປີ' }
   return `${limitDay} ວັນ / ${typeMap[key] || limitType}`
 }
+
+// Lao honorific for a person's name: ທ່ານ (male), ທ່ານ ນາງ (female).
+// Unknown / missing gender → no prefix rather than a guess.
+export function laoHonorific(gender?: string | null): string {
+  const g = (gender ?? "").trim().toLowerCase()
+  if (g === "male" || g === "m" || g === "ຊາຍ") return "ທ່ານ"
+  if (g === "female" || g === "f" || g === "ຍິງ") return "ທ່ານ ນາງ"
+  return ""
+}
+
+export function withLaoHonorific(name: string | undefined | null, gender?: string | null): string {
+  const n = (name ?? "").trim()
+  const h = laoHonorific(gender)
+  return h && n ? `${h} ${n}` : n
+}

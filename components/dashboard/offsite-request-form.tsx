@@ -80,6 +80,8 @@ import {
 import { useAuth } from "@/lib/auth-context";
 import { db } from "@/lib/firebase";
 import { cn } from "@/lib/utils";
+import { withLaoHonorific } from "@/lib/format";
+import { useEmployeeGenders } from "@/hooks/use-employee-genders";
 import {
   ACTIVITY_TYPES,
   FIELDS_BY_TYPE,
@@ -115,7 +117,13 @@ import type {
 import {
   canApproverEditOffsite,
   hasNoOffsiteDecisionYet,
+  type OffsiteApprover,
 } from "@/services/offsite-approval";
+import {
+  offsiteEditErrorMessage,
+  OffsiteEditError,
+  saveOffsiteApproverEdit,
+} from "@/services/workOutside";
 import {
   fetchActiveLegalBasis,
   legalBasisToReference,
@@ -202,9 +210,10 @@ interface Props {
   onSuccess?: () => void;
   onDirtyChange?: (dirty: boolean) => void;
   initialData?: OffsiteRequestDoc;
-  // 'approver': the department head who approved is editing (see
-  // canApproverEditOffsite). The requester, participants' owner and the
-  // approval decisions stay as they are on the doc.
+  // 'approver': a department head in scope is editing before HR decides (see
+  // getOffsiteEditBlock). The requester and the approval decisions stay as
+  // they are on the doc; the save goes through saveOffsiteApproverEdit, which
+  // also writes the workOutsideEditHistory entry.
   editAs?: "owner" | "approver";
 }
 
@@ -379,6 +388,20 @@ export default function OffsiteRequestForm({
   const { user } = useAuth();
   const isEditMode = !!initialData;
   const isApproverEdit = isEditMode && editAs === "approver";
+  // Same shape the detail page passes to getOffsiteEditBlock.
+  const editApprover: OffsiteApprover = {
+    uid: user?.uid || user?.id || "",
+    workLocationUuid:
+      typeof user?.workLocation === "object"
+        ? (user.workLocation as { uuid?: string })?.uuid
+        : undefined,
+    departmentUuid:
+      typeof user?.department === "object"
+        ? (user.department as { uuid?: string })?.uuid
+        : undefined,
+    canApproveDepartment: user?.rolePermissions?.approveDepartment ?? false,
+    canApproveBranch: user?.rolePermissions?.approveBranch ?? false,
+  };
 
   // ── step ──
   const [step, setStep] = useState(1);
@@ -501,10 +524,22 @@ export default function OffsiteRequestForm({
   const [teammates, setTeammates] = useState<TeammateEntry[]>(
     () => initialData?.teammate ?? [],
   );
+  // Teammates from older docs carry no gender — look it up for the honorific.
+  const teammateGenders = useEmployeeGenders(
+    teammates.filter((t) => !t.gender).map((t) => t.uid),
+  );
+  const teammateName = (tm: TeammateEntry) =>
+    withLaoHonorific(
+      tm.fullNameLo || tm.fullNameEn,
+      tm.gender ?? teammateGenders[tm.uid],
+    );
   const [teammateSearchOpen, setTeammateSearchOpen] = useState(false);
 
   // ── doc upload ──
   const [docFile, setDocFile] = useState<File | null>(null);
+
+  // ── approver edit: why it was changed (saved in workOutsideEditHistory) ──
+  const [editReason, setEditReason] = useState("");
 
   // ── excel auto-fill ──
   const excelInputRef = useRef<HTMLInputElement>(null);
@@ -735,6 +770,8 @@ export default function OffsiteRequestForm({
         remark: "",
         photoUrl:
           resolvePhotoUrl(emp.profileImage) ?? resolvePhotoUrl(emp.photo3x4Url),
+        // Dropped by stripUndefined at submit when the employee has none
+        gender: emp.gender || undefined,
       },
     ]);
     setTeammateSearchOpen(false);
@@ -965,6 +1002,10 @@ export default function OffsiteRequestForm({
 
   async function handleSubmit() {
     if (!user) return;
+    if (isApproverEdit && !editReason.trim()) {
+      toast.error("ກະລຸນາໃສ່ເຫດຜົນການແກ້ໄຂ");
+      return;
+    }
     setIsSubmitting(true);
     try {
       // Re-check the LIVE document, not the copy the list rendered: an approver
@@ -974,13 +1015,10 @@ export default function OffsiteRequestForm({
       if (isEditMode && initialData) {
         const fresh = await getDoc(doc(db, "workOutside", initialData.id));
         const freshData = fresh.data() as
-          | {
-              status?: string;
-              approvals?: ({ role?: string; decision?: string; reviewedByUid?: string } | null)[];
-            }
+          | Parameters<typeof canApproverEditOffsite>[0]
           | undefined;
         const editable = isApproverEdit
-          ? !!freshData && canApproverEditOffsite(freshData, user.uid ?? "")
+          ? !!freshData && canApproverEditOffsite(freshData, editApprover)
           : !!freshData &&
             freshData.status === "pending" &&
             hasNoOffsiteDecisionYet(freshData.approvals);
@@ -1081,7 +1119,33 @@ export default function OffsiteRequestForm({
         ...contentFields,
       };
 
-      if (isEditMode && initialData) {
+      if (isApproverEdit && initialData) {
+        // Department head's edit: saved in one transaction together with its
+        // workOutsideEditHistory entry, re-checked against the live doc there.
+        const docApprovers = initialData.requiredApprovers ?? [];
+        const nextApprovers = getRequiredApprovers(
+          activityCode!,
+          docApprovers.includes("manager"),
+        );
+        const chainChanged =
+          docApprovers.length > 0 &&
+          nextApprovers.join() !== docApprovers.join();
+        const basePayload = stripUndefined(payload);
+        await saveOffsiteApproverEdit({
+          requestId: initialData.id,
+          approver: editApprover,
+          payload: basePayload,
+          removedKeys: contentKeysToDelete(rules, isLegacy, basePayload, initialData),
+          nextApprovers: chainChanged ? nextApprovers : null,
+          editReason: editReason.trim(),
+          editorName:
+            fullNameLo || fullNameEn || user.uid || "",
+          actorRoleUuid: user.rolesUid,
+          actorRoleName: user.rolesName,
+          workLocation: extractWorkLocationLog(user.workLocation),
+        });
+        toast.success(`ແກ້ໄຂສຳເລັດ — ${initialData.requestNo}`);
+      } else if (isEditMode && initialData) {
         // A type switch can change the approver chain (AUDIT skips hr for
         // LPB). Edits only run before any decision, so a rebuilt chain is all
         // pending. LPB is read from the doc's chain, not the editor's role.
@@ -1189,6 +1253,14 @@ export default function OffsiteRequestForm({
       resetForm();
     } catch (err) {
       console.error(err);
+      // saveOffsiteApproverEdit logs its own audit entry and refusal reason.
+      if (isApproverEdit) {
+        toast.error(offsiteEditErrorMessage(err));
+        if (err instanceof OffsiteEditError && err.code !== "no_changes") {
+          onSuccess?.();
+        }
+        return;
+      }
       await logAudit({
         action: isEditMode ? "offsite.request.update" : "offsite.request.create",
         actorUid: user.uid ?? user.id ?? "",
@@ -2323,7 +2395,7 @@ export default function OffsiteRequestForm({
                       </Avatar>
                       <div className="flex-1 min-w-0">
                         <p className="text-sm font-medium truncate">
-                          {tm.fullNameLo}
+                          {teammateName(tm)}
                         </p>
                         <p className="text-xs text-muted-foreground truncate">
                           {tm.jobTitle}
@@ -2565,7 +2637,7 @@ export default function OffsiteRequestForm({
                         key={tm.uid}
                         className="flex items-center justify-between text-sm"
                       >
-                        <span>{tm.fullNameLo}</span>
+                        <span>{teammateName(tm)}</span>
                         <span className="text-xs text-muted-foreground bg-muted px-2 py-0.5 rounded-full">
                           {tm.position}
                         </span>
@@ -2576,6 +2648,24 @@ export default function OffsiteRequestForm({
               </Card>
             )}
           </div>
+
+          {isApproverEdit && (
+            <div className="space-y-1.5">
+              <label htmlFor="offsite-edit-reason" className="text-sm font-medium">
+                ເຫດຜົນການແກ້ໄຂ <span className="text-destructive">*</span>
+              </label>
+              <Textarea
+                id="offsite-edit-reason"
+                placeholder="ເປັນຫຍັງຈຶ່ງແກ້ໄຂ (ບັນທຶກໄວ້ໃນປະຫວັດການແກ້ໄຂ)"
+                value={editReason}
+                onChange={(e) => setEditReason(e.target.value)}
+                rows={2}
+              />
+              <p className="text-muted-foreground text-xs">
+                ແກ້ໄຂໄດ້ຈົນກວ່າ HR ຈະອະນຸມັດ — ທຸກການແກ້ໄຂຈະຖືກບັນທຶກໄວ້
+              </p>
+            </div>
+          )}
 
           <div className="flex justify-between pt-2">
             <Button variant="outline" onClick={() => setStep(2)}>

@@ -59,6 +59,8 @@ import { useTodayCheckInAttendance } from "@/lib/use-attendance-queries";
 import { useTodayLeavesByWorkLocation } from "@/lib/use-leave-queries";
 import { useTodayOffsiteByWorkLocation } from "@/lib/use-work-outside-queries";
 import type { LeaveData } from "@/types/employee";
+import { withLaoHonorific } from "@/lib/format";
+import { useEmployeeGenders } from "@/hooks/use-employee-genders";
 // Reusable Sheet Detail Component
 function LeaveDetailSheet({
   leave,
@@ -485,6 +487,21 @@ export function TodayOffsiteSection() {
   const { data: todayOffsiteRecords = [], isLoading } =
     useTodayOffsiteByWorkLocation(workLocationUuid);
 
+  // Teammates from older docs (and the requester fallback) carry no gender —
+  // look it up by uid for the honorific.
+  const memberGenders = useEmployeeGenders(
+    todayOffsiteRecords.flatMap((r) =>
+      r.teammate?.length
+        ? r.teammate.filter((t) => !t.gender).map((t) => t.uid)
+        : [r.createdByUid],
+    ),
+  );
+  const memberName = (member: { uid?: string; fullNameLo?: string; fullNameEn?: string; gender?: string }) =>
+    withLaoHonorific(
+      member.fullNameLo || member.fullNameEn,
+      member.gender ?? (member.uid ? memberGenders[member.uid] : undefined),
+    );
+
   return (
     <div>
       <div className="flex items-center justify-between mb-4">
@@ -553,7 +570,7 @@ export function TodayOffsiteSection() {
                       </DialogTrigger>
                       <DialogContent className="sm:max-w-sm">
                         <DialogHeader>
-                          <DialogTitle>{member.fullNameLo}</DialogTitle>
+                          <DialogTitle>{memberName(member)}</DialogTitle>
                           <DialogDescription>
                             {member.department?.department}
                           </DialogDescription>
@@ -570,7 +587,7 @@ export function TodayOffsiteSection() {
 
                     <div className="flex-1 min-w-0">
                       <p className="font-semibold text-sm text-foreground truncate">
-                        {member.fullNameLo}
+                        {memberName(member)}
                       </p>
                       <p className="text-xs text-muted-foreground truncate">
                         {member.department?.department}

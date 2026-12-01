@@ -47,6 +47,10 @@ rules_version = '2';
 //   - attendanceOT match block (read: signed-in, write: Cloud Function only)
 //   - isLeaveApprover() also accepts role.midManageLeave
 //
+// CHANGED 2026-12-01 — workOutside: a department head in scope may edit a
+//   request until HR / manager decides (was: only the head who had approved);
+//   each such edit must write a workOutsideEditHistory entry (new collection).
+//
 // Keep BOTH repos' firestore.rules byte-identical: a deploy replaces the whole ruleset.
 //
 // NOTE (structure cleanup pass):
@@ -191,19 +195,49 @@ service cloud.firestore {
         && offsiteSlotUnchanged(2);
     }
 
-    // The department head who approved may edit the request while it is pending
-    // and neither hr nor manager has decided. Mirrors canApproverEditOffsite in
-    // services/offsite-approval.ts. Their own decision (slot 0) must survive the
-    // edit; a type switch may rebuild the later slots, but only as undecided.
-    function isOffsiteApproverEdit() {
+    // Same scope as getOffsiteApprovalBlock (services/offsite-approval.ts):
+    // approveBranch → requester in the same work location; approveDepartment →
+    // same work location AND department. Compared on the employee doc's
+    // workLocation.uuid / department.uuid, exactly the fields the portal uses.
+    function offsiteInApproverScope() {
+      let emp = get(/databases/$(database)/documents/employees/$(request.auth.uid)).data;
+      let rolesUid = emp.get('rolesUid', null);
+      let role = rolesUid != null
+        ? get(/databases/$(database)/documents/roles/$(rolesUid)).data.role
+        : {};
+      let loc = emp.get('workLocation', null);
+      let dep = emp.get('department', null);
+      let req = resource.data.get('requester', {});
+      return loc is map
+        && loc.get('uuid', '') != ''
+        && loc.get('uuid', '') == req.get('workLocation', {}).get('uuid', null)
+        && (role.get('approveBranch', false) == true
+          || (dep is map
+            && dep.get('uuid', '') != ''
+            && dep.get('uuid', '') == req.get('department', {}).get('uuid', null)));
+    }
+
+    // A department head in scope may edit the request while it is pending and
+    // neither hr nor manager has decided — before or after their own slot is
+    // approved (changed 2026-12-01: was only the head who had approved). Once
+    // HR / manager decides, the head is locked out. Mirrors getOffsiteEditBlock
+    // in services/offsite-approval.ts.
+    //   - slot 0 (head) must survive the edit unchanged; a type switch may
+    //     rebuild the later slots, but only as undecided.
+    //   - every edit must point lastEditHistoryId at a NEW
+    //     workOutsideEditHistory entry written in the same transaction
+    //     (saveOffsiteApproverEdit), so no head edit goes unrecorded.
+    function isOffsiteApproverEdit(docId) {
       let approvals = resource.data.get('approvals', []);
       let after = request.resource.data.get('approvals', []);
+      let historyId = request.resource.data.get('lastEditHistoryId', null);
       return resource.data.status == 'pending'
+        && resource.data.get('createdByUid', null) != request.auth.uid
+        && resource.data.get('requester', {}).get('uid', null) != request.auth.uid
+        && offsiteInApproverScope()
         && approvals.size() > 0
         && approvals[0] != null
         && approvals[0].role == 'departmentHead'
-        && approvals[0].decision == 'approved'
-        && approvals[0].get('reviewedByUid', null) == request.auth.uid
         && offsiteSlotUndecided(approvals, 1)
         && offsiteSlotUndecided(approvals, 2)
         && offsiteSlotUnchanged(0)
@@ -212,7 +246,10 @@ service cloud.firestore {
         && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
           'status', 'rejectReason', 'requester', 'requestNo',
           'createdByUid', 'createdBy', 'createdAt'
-        ]);
+        ])
+        && historyId is string
+        && historyId != resource.data.get('lastEditHistoryId', null)
+        && existsAfter(/databases/$(database)/documents/workOutsideEditHistory/$(historyId));
     }
 
     function isIT() {
@@ -516,6 +553,15 @@ service cloud.firestore {
     }
 
     // ==========================================================
+    // workOutsideNumberCounters — counter ເລກທີອອກວຽກນອກ (ແຍກຈາກໃບລາ), doc id "{year}_{branchCode}"
+    // ຂຽນໄດ້ສະເພາະ Cloud Function (work-outside-doc-number-generator) — client ອ່ານຢ່າງດຽວ
+    // ==========================================================
+    match /workOutsideNumberCounters/{docId} {
+      allow read: if isSignedIn();
+      allow write: if false;
+    }
+
+    // ==========================================================
     // workOutside  (consolidated — was 2 conflicting match blocks)
     // Bug fixed: isisHeadOfDep (typo) → isHeadOfDep()
     // ==========================================================
@@ -545,14 +591,15 @@ service cloud.firestore {
             (workOutsideNoDecisionYet()
               && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
                 'approvals', 'status', 'requiredApprovers', 'rejectReason',
-                'requestNo', 'createdByUid', 'createdBy', 'createdAt'
+                'requestNo', 'createdByUid', 'createdBy', 'createdAt',
+                'lastEditHistoryId', 'editCount', 'updatedByUid'
               ]))
             // Cancel — allowed for the whole pending phase, and nothing else.
             || (request.resource.data.status == 'cancelled'
               && request.resource.data.diff(resource.data).affectedKeys()
                 .hasOnly(['status', 'updatedAt', 'updatedBy']))
           ))
-          || (isOffsiteDeptApprover() && (isOffsiteDeptDecision() || isOffsiteApproverEdit()))
+          || (isOffsiteDeptApprover() && (isOffsiteDeptDecision() || isOffsiteApproverEdit(docId)))
           || isOffsiteManager()
           || isAdmin()
         );
@@ -579,6 +626,25 @@ service cloud.firestore {
 
         allow delete: if isAdmin();
       }
+    }
+
+    // ==========================================================
+    // workOutsideEditHistory (2026-12-01) — one entry per department-head edit
+    // of a workOutside request (saveOffsiteApproverEdit). Top-level on purpose:
+    // workOutside/{id}/{any} lets any approver update, which would make the
+    // history editable. Created only together with the edit (the request's
+    // lastEditHistoryId must name this entry); never updated or deleted.
+    // ==========================================================
+    match /workOutsideEditHistory/{entryId} {
+      allow read: if isSignedIn()
+        && (isApprover()
+          || isAdmin()
+          || request.auth.uid in resource.data.get('participantIds', []));
+      allow create: if isOffsiteDeptApprover()
+        && request.resource.data.editedByUid == request.auth.uid
+        && getAfter(/databases/$(database)/documents/workOutside/$(request.resource.data.requestId))
+          .data.get('lastEditHistoryId', null) == entryId;
+      allow update, delete: if false;
     }
 
     // ==========================================================

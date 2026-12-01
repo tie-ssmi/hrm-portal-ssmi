@@ -25,6 +25,8 @@ import { useAuth } from "@/lib/auth-context";
 import { useAllTodayOffsite } from "@/lib/use-work-outside-queries";
 import { useWorkLocations } from "@/lib/use-work-location-queries";
 import type { Department, OffsiteRequestDoc } from "@/types/workOutside";
+import { withLaoHonorific } from "@/lib/format";
+import { useEmployeeGenders } from "@/hooks/use-employee-genders";
 
 // ── helpers ────────────────────────────────────────────────────────────────
 
@@ -58,6 +60,7 @@ type TripPersonRow = {
   uid: string;
   fullNameLo: string;
   fullNameEn: string;
+  gender?: string;
   jobTitle: string;
   department: Department;
   photoUrl?: string;
@@ -70,6 +73,7 @@ function tripMembers(record: OffsiteRequestDoc): TripPersonRow[] {
     uid: m.uid,
     fullNameLo: m.fullNameLo,
     fullNameEn: m.fullNameEn,
+    gender: m.gender,
     jobTitle: m.jobTitle,
     department: m.department,
     photoUrl: m.photoUrl,
@@ -135,6 +139,10 @@ export default function OffsiteTodayPage() {
   const rows = useMemo(
     () => filteredRecords.flatMap(tripMembers),
     [filteredRecords],
+  );
+
+  const rowGenders = useEmployeeGenders(
+    rows.filter((r) => !r.gender).map((r) => r.uid),
   );
 
   const grouped = useMemo(() => {
@@ -280,7 +288,10 @@ export default function OffsiteTodayPage() {
                           </Avatar>
                           <div className="min-w-0 flex-1">
                             <p className="text-foreground truncate text-sm font-semibold">
-                              {row.fullNameLo || row.fullNameEn}
+                              {withLaoHonorific(
+                                row.fullNameLo || row.fullNameEn,
+                                row.gender ?? rowGenders[row.uid],
+                              )}
                             </p>
                             <p
                               className="text-muted-foreground truncate text-xs"
