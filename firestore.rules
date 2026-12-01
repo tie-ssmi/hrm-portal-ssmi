@@ -227,7 +227,7 @@ service cloud.firestore {
     //   - every edit must point lastEditHistoryId at a NEW
     //     workOutsideEditHistory entry written in the same transaction
     //     (saveOffsiteApproverEdit), so no head edit goes unrecorded.
-    function isOffsiteApproverEdit(docId) {
+    function isOffsiteApproverEdit() {
       let approvals = resource.data.get('approvals', []);
       let after = request.resource.data.get('approvals', []);
       let historyId = request.resource.data.get('lastEditHistoryId', null);
@@ -555,6 +555,16 @@ service cloud.firestore {
     // ==========================================================
     // workOutsideNumberCounters — counter ເລກທີອອກວຽກນອກ (ແຍກຈາກໃບລາ), doc id "{year}_{branchCode}"
     // ຂຽນໄດ້ສະເພາະ Cloud Function (work-outside-doc-number-generator) — client ອ່ານຢ່າງດຽວ
+    // (copied 2026-12-01 from the admin repo's rules — the admin leave-number report reads it)
+    // ==========================================================
+    match /workOutsideNumberCounters/{docId} {
+      allow read: if isSignedIn();
+      allow write: if false;
+    }
+
+    // ==========================================================
+    // workOutsideNumberCounters — counter ເລກທີອອກວຽກນອກ (ແຍກຈາກໃບລາ), doc id "{year}_{branchCode}"
+    // ຂຽນໄດ້ສະເພາະ Cloud Function (work-outside-doc-number-generator) — client ອ່ານຢ່າງດຽວ
     // ==========================================================
     match /workOutsideNumberCounters/{docId} {
       allow read: if isSignedIn();
@@ -599,7 +609,7 @@ service cloud.firestore {
               && request.resource.data.diff(resource.data).affectedKeys()
                 .hasOnly(['status', 'updatedAt', 'updatedBy']))
           ))
-          || (isOffsiteDeptApprover() && (isOffsiteDeptDecision() || isOffsiteApproverEdit(docId)))
+          || (isOffsiteDeptApprover() && (isOffsiteDeptDecision() || isOffsiteApproverEdit()))
           || isOffsiteManager()
           || isAdmin()
         );
