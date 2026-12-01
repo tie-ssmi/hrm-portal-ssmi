@@ -39,6 +39,25 @@ export function PWARegister() {
   useEffect(() => {
     if (!('serviceWorker' in navigator)) return
 
+    // Dev: no service worker. sw.js serves /_next/static/ cache-first, and dev
+    // chunk names don't change when the code does, so an edited module kept
+    // running its old cached copy (e.g. "getOffsiteEditBlock is not a
+    // function" after the export was added). Remove any SW + caches left over
+    // from an earlier dev session. Production chunks are content-hashed.
+    if (process.env.NODE_ENV !== 'production') {
+      navigator.serviceWorker
+        .getRegistrations()
+        .then((regs) => Promise.all(regs.map((r) => r.unregister())))
+        .catch(() => {})
+      if ('caches' in window) {
+        caches
+          .keys()
+          .then((keys) => Promise.all(keys.map((k) => caches.delete(k))))
+          .catch(() => {})
+      }
+      return
+    }
+
     navigator.serviceWorker
       .register('/sw.js', { scope: '/' })
       .then((reg) => {
