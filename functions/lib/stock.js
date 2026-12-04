@@ -52,6 +52,7 @@ var __importStar = (this && this.__importStar) || (function () {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.stockAutoRejectCrossMonth = exports.stockSubmitFeedback = exports.stockLogAction = exports.stockSyncProfile = exports.stockSaveProduct = exports.stockCancel = exports.stockDecide = exports.stockRestock = exports.stockCreateRequest = exports.productDocId = exports.isLPB = exports.stockBranchOf = exports.normalizeLao = exports.STOCK_SCOPES = exports.STOCK_PERMS = void 0;
 exports.resolveStockAccess = resolveStockAccess;
+exports.applyStockOverride = applyStockOverride;
 exports.stockReadProfile = stockReadProfile;
 const crypto_1 = require("crypto");
 const admin = __importStar(require("firebase-admin"));
@@ -81,7 +82,8 @@ exports.STOCK_PERMS = [
     "stockApproveHead", // ອະນຸມັດຂັ້ນຫົວໜ້າ (+ email ຄຳຂໍໃໝ່)
     "stockApproveWarehouse", // ອະນຸມັດຂັ້ນສາງ = ຕັດສະຕັອກ (+ email)
     "stockApproveAll", // ອະນຸມັດທຸກຂັ້ນ ທຸກສາຂາ + ຂ້າມເດືອນ
-    "stockRestock", // ຮັບເຂົ້າ + ເພີ່ມ/ແກ້ສິນຄ້າ
+    "stockRestock", // ຮັບເຂົ້າ (ຂໍຮັບສິນຄ້າເຂົ້າສາງ)
+    "stockEditProduct", // ເພີ່ມ/ແກ້ສິນຄ້າ (ຊື່/ໝວດ/ຫົວໜ່ວຍ/ຮູບ)
     "stockEditQty", // ແກ້ຈຳນວນສະຕັອກໂດຍກົງ
     "stockReport", // Dashboard / Report
     "stockLogs", // System Logs
@@ -92,9 +94,9 @@ exports.STOCK_SCOPES = ["own", "department", "branch", "all"];
 const LEGACY_STOCK_ROLES = {
     Staff: { perms: ["stockWithdraw"], scope: "own" },
     Head: { perms: ["stockWithdraw", "stockApproveHead"], scope: "department" },
-    Warehouse: { perms: ["stockWithdraw", "stockApproveWarehouse", "stockRestock", "stockReport"], scope: "branch" },
+    Warehouse: { perms: ["stockWithdraw", "stockApproveWarehouse", "stockRestock", "stockEditProduct", "stockReport"], scope: "branch" },
     Admin: {
-        perms: ["stockWithdraw", "stockApproveAll", "stockRestock", "stockEditQty", "stockReport", "stockLogs"],
+        perms: ["stockWithdraw", "stockApproveAll", "stockRestock", "stockEditProduct", "stockEditQty", "stockReport", "stockLogs"],
         scope: "all",
     },
     IT: { perms: ["stockApproveAll", "stockReport", "stockLogs"], scope: "all" },
@@ -115,6 +117,9 @@ function resolveStockAccess(role, who) {
     if (hasFlags) {
         for (const k of exports.STOCK_PERMS)
             perms[k] = role[k] === true;
+        // Roles saved before "ເພີ່ມ/ແກ້ສິນຄ້າ" was split from "ຮັບເຂົ້າ" keep editing until re-saved.
+        if (typeof role.stockEditProduct !== "boolean")
+            perms.stockEditProduct = perms.stockRestock;
         return { perms, scope: isScope(role.stockScope) ? role.stockScope : "own", legacy: null };
     }
     const legacyName = String((_a = role.stockRole) !== null && _a !== void 0 ? _a : "");
@@ -131,6 +136,64 @@ function resolveStockAccess(role, who) {
         perms.stockReport = true;
     }
     return { perms, scope, legacy: legacyName };
+}
+const STOCK_OVERRIDE_KEYS = ["accessStock", ...exports.STOCK_PERMS];
+const entryActive = (e, now) => {
+    if (!e)
+        return false;
+    if (!e.expiresAt)
+        return true;
+    const t = new Date(e.expiresAt).getTime();
+    return Number.isFinite(t) && t > now.getTime();
+};
+function applyStockOverride(role, ov, who, now = new Date()) {
+    var _a;
+    const grant = (k) => { var _a; return entryActive((_a = ov === null || ov === void 0 ? void 0 : ov.grants) === null || _a === void 0 ? void 0 : _a[k], now); };
+    const deny = (k) => { var _a; return entryActive((_a = ov === null || ov === void 0 ? void 0 : ov.denies) === null || _a === void 0 ? void 0 : _a[k], now); };
+    const touched = STOCK_OVERRIDE_KEYS.filter((k) => grant(k) || deny(k));
+    const sc = ov === null || ov === void 0 ? void 0 : ov.stockScope;
+    const scope = sc && entryActive(sc, now) && isScope(sc.value) ? sc.value : null;
+    if (touched.length === 0 && !scope)
+        return role;
+    const out = Object.assign({}, role);
+    const hasFlags = exports.STOCK_PERMS.some((k) => typeof role[k] === "boolean") || isScope(role.stockScope);
+    if (!hasFlags) {
+        // reuse resolveStockAccess so the LPB per-person widening of old roles is kept
+        const legacy = resolveStockAccess(role, who);
+        for (const k of exports.STOCK_PERMS)
+            out[k] = !!(legacy === null || legacy === void 0 ? void 0 : legacy.perms[k]);
+        out.stockScope = (_a = legacy === null || legacy === void 0 ? void 0 : legacy.scope) !== null && _a !== void 0 ? _a : "own";
+        if (!legacy)
+            out.accessStock = false;
+    }
+    else if (typeof role.stockEditProduct !== "boolean") {
+        out.stockEditProduct = role.stockRestock === true;
+    }
+    delete out.stockRole;
+    for (const k of touched) {
+        if (deny(k))
+            out[k] = false;
+        else if (grant(k))
+            out[k] = true;
+    }
+    if (scope)
+        out.stockScope = scope;
+    if (!isScope(out.stockScope))
+        out.stockScope = "own";
+    if (!deny("accessStock") && exports.STOCK_PERMS.some((k) => grant(k) && out[k] === true))
+        out.accessStock = true;
+    return out;
+}
+/** HRM override doc of `uid`; any read error -> null (= role only, the old behaviour). */
+async function stockOverrideOf(uid) {
+    try {
+        const snap = await db().doc(`permissionOverrides/${uid}`).get();
+        return snap.exists ? snap.data() : null;
+    }
+    catch (err) {
+        console.warn("[stock] permissionOverrides read failed — role only:", uid, err);
+        return null;
+    }
 }
 // Department names are HRM's (employees.department.department).
 const HR_DEPT = "ພະແນກບໍລິຫານ ແລະ ບຸກຄະລາກອນ";
@@ -165,9 +228,13 @@ async function stockUserOf(req) {
     if (!(emp === null || emp === void 0 ? void 0 : emp.rolesUid) || emp.resignedAt)
         throw new https_1.HttpsError("permission-denied", "ບໍ່ພົບຂໍ້ມູນພະນັກງານໃນ HRM");
     const roleDoc = (_b = (await db().doc(`roles/${emp.rolesUid}`).get()).data()) !== null && _b !== void 0 ? _b : {};
-    const role = ((_c = roleDoc.role) !== null && _c !== void 0 ? _c : {});
     const department = departmentOf(emp);
     const branch = (0, exports.stockBranchOf)(emp);
+    // role + HRM per-person override (ສິດພິເສດລາຍຄົນ)
+    const role = applyStockOverride(((_c = roleDoc.role) !== null && _c !== void 0 ? _c : {}), await stockOverrideOf(uid), {
+        branch,
+        department,
+    });
     const access = resolveStockAccess(role, { branch, department });
     if (!access)
         throw new https_1.HttpsError("permission-denied", "Role ໃນ HRM ບໍ່ມີສິດລະບົບສາງ (accessStock)");
@@ -271,7 +338,7 @@ const NOTIFY = {
 };
 /** HRM employees who approve this stage in `branch` (optionally one department). */
 async function recipients(stage, branch, department) {
-    var _a;
+    var _a, _b, _c, _d;
     const { perm, legacy } = NOTIFY[stage];
     const [byFlag, byLegacy] = await Promise.all([
         db().collection("roles").where(`role.${perm}`, "==", true).get(),
@@ -296,6 +363,30 @@ async function recipients(stage, branch, department) {
                 continue;
             out.add(e.email.toLowerCase());
         }
+    }
+    // Per-person overrides can add or remove this stage for someone, whatever their role says.
+    try {
+        const ovSnap = await db().collection("permissionOverrides").get();
+        for (const ovDoc of ovSnap.docs) {
+            const ov = ovDoc.data();
+            const e = (await db().doc(`employees/${ovDoc.id}`).get()).data();
+            if (!(e === null || e === void 0 ? void 0 : e.email) || !e.rolesUid)
+                continue;
+            const who = { branch: (0, exports.stockBranchOf)(e), department: departmentOf(e) };
+            const baseRole = ((_c = (_b = (await db().doc(`roles/${e.rolesUid}`).get()).data()) === null || _b === void 0 ? void 0 : _b.role) !== null && _c !== void 0 ? _c : {});
+            const role = applyStockOverride(baseRole, ov, who);
+            if (role === baseRole)
+                continue; // no stock override -> role decided above
+            const email = e.email.toLowerCase();
+            const inScope = !e.resignedAt && who.branch === branch && (!department || who.department === department);
+            if (inScope && ((_d = resolveStockAccess(role, who)) === null || _d === void 0 ? void 0 : _d.perms[perm]))
+                out.add(email);
+            else
+                out.delete(email);
+        }
+    }
+    catch (err) {
+        console.warn("[stock] override recipients skipped:", err);
     }
     return [...out];
 }
@@ -582,11 +673,11 @@ exports.stockCancel = (0, https_1.onCall)(CALLABLE, async (req) => {
     await writeLog(u, "Cancel Request", `Cancelled (was ${result.status}), Comment: ${comment || "-"}${moved}`, reqId);
     return { success: true };
 });
-/** stockRestock: create or edit a product (stock only on create). stockEditQty: may also set stock. */
+/** stockEditProduct: create or edit a product (no quantity). stockEditQty: may also set stock. */
 exports.stockSaveProduct = (0, https_1.onCall)(CALLABLE, async (req) => {
     var _a;
     const u = await stockUserOf(req);
-    if (!u.perms.stockRestock && !u.perms.stockEditQty)
+    if (!u.perms.stockEditProduct && !u.perms.stockEditQty)
         throw new https_1.HttpsError("permission-denied", "ທ່ານບໍ່ມີສິດແກ້ໄຂສິນຄ້າ");
     const d = ((_a = req.data) !== null && _a !== void 0 ? _a : {});
     const code = str(d.id, 100).trim();

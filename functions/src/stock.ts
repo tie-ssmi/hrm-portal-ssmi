@@ -48,7 +48,8 @@ export const STOCK_PERMS = [
   "stockApproveHead", // ອະນຸມັດຂັ້ນຫົວໜ້າ (+ email ຄຳຂໍໃໝ່)
   "stockApproveWarehouse", // ອະນຸມັດຂັ້ນສາງ = ຕັດສະຕັອກ (+ email)
   "stockApproveAll", // ອະນຸມັດທຸກຂັ້ນ ທຸກສາຂາ + ຂ້າມເດືອນ
-  "stockRestock", // ຮັບເຂົ້າ + ເພີ່ມ/ແກ້ສິນຄ້າ
+  "stockRestock", // ຮັບເຂົ້າ (ຂໍຮັບສິນຄ້າເຂົ້າສາງ)
+  "stockEditProduct", // ເພີ່ມ/ແກ້ສິນຄ້າ (ຊື່/ໝວດ/ຫົວໜ່ວຍ/ຮູບ)
   "stockEditQty", // ແກ້ຈຳນວນສະຕັອກໂດຍກົງ
   "stockReport", // Dashboard / Report
   "stockLogs", // System Logs
@@ -62,9 +63,9 @@ export type StockScope = (typeof STOCK_SCOPES)[number];
 const LEGACY_STOCK_ROLES: Record<string, { perms: StockPerm[]; scope: StockScope }> = {
   Staff: { perms: ["stockWithdraw"], scope: "own" },
   Head: { perms: ["stockWithdraw", "stockApproveHead"], scope: "department" },
-  Warehouse: { perms: ["stockWithdraw", "stockApproveWarehouse", "stockRestock", "stockReport"], scope: "branch" },
+  Warehouse: { perms: ["stockWithdraw", "stockApproveWarehouse", "stockRestock", "stockEditProduct", "stockReport"], scope: "branch" },
   Admin: {
-    perms: ["stockWithdraw", "stockApproveAll", "stockRestock", "stockEditQty", "stockReport", "stockLogs"],
+    perms: ["stockWithdraw", "stockApproveAll", "stockRestock", "stockEditProduct", "stockEditQty", "stockReport", "stockLogs"],
     scope: "all",
   },
   IT: { perms: ["stockApproveAll", "stockReport", "stockLogs"], scope: "all" },
@@ -84,6 +85,8 @@ export function resolveStockAccess(role: Record<string, unknown>, who: { branch:
   const perms = Object.fromEntries(STOCK_PERMS.map((k) => [k, false])) as Record<StockPerm, boolean>;
   if (hasFlags) {
     for (const k of STOCK_PERMS) perms[k] = role[k] === true;
+    // Roles saved before "ເພີ່ມ/ແກ້ສິນຄ້າ" was split from "ຮັບເຂົ້າ" keep editing until re-saved.
+    if (typeof role.stockEditProduct !== "boolean") perms.stockEditProduct = perms.stockRestock;
     return { perms, scope: isScope(role.stockScope) ? role.stockScope : ("own" as StockScope), legacy: null };
   }
   const legacyName = String(role.stockRole ?? "");
@@ -97,6 +100,75 @@ export function resolveStockAccess(role: Record<string, unknown>, who: { branch:
     perms.stockReport = true;
   }
   return { perms, scope, legacy: legacyName };
+}
+
+// ---- Per-person Stock overrides (HRM "ສິດພິເສດລາຍຄົນ", 2026-12-03) -------
+// permissionOverrides/{uid} = { grants, denies, stockScope } written by HRM (manageRole).
+// Same logic as applyStockOverride in HRM-System-SSMI frontend/src/helpers/permissionOverrides.ts,
+// functions/src/permission-overrides.ts and ssmi-service features/stock/hrm-user.ts — keep identical.
+// No active stock entry -> the role is returned unchanged (old behaviour). Otherwise an old
+// stockRole is turned into flags first; LPB Warehouse / LPB HR Head keep their old "all"
+// (+ Report for HR Head) unless the override sets a scope itself.
+type OverrideEntry = { expiresAt?: string | null };
+export type StockOverride = {
+  grants?: Record<string, OverrideEntry>;
+  denies?: Record<string, OverrideEntry>;
+  stockScope?: (OverrideEntry & { value?: string }) | null;
+};
+const STOCK_OVERRIDE_KEYS = ["accessStock", ...STOCK_PERMS] as string[];
+
+const entryActive = (e: OverrideEntry | null | undefined, now: Date) => {
+  if (!e) return false;
+  if (!e.expiresAt) return true;
+  const t = new Date(e.expiresAt).getTime();
+  return Number.isFinite(t) && t > now.getTime();
+};
+
+export function applyStockOverride(
+  role: Record<string, unknown>,
+  ov: StockOverride | null | undefined,
+  who: { branch: string; department: string },
+  now: Date = new Date(),
+): Record<string, unknown> {
+  const grant = (k: string) => entryActive(ov?.grants?.[k], now);
+  const deny = (k: string) => entryActive(ov?.denies?.[k], now);
+  const touched = STOCK_OVERRIDE_KEYS.filter((k) => grant(k) || deny(k));
+  const sc = ov?.stockScope;
+  const scope = sc && entryActive(sc, now) && isScope(sc.value) ? sc.value : null;
+  if (touched.length === 0 && !scope) return role;
+
+  const out: Record<string, unknown> = { ...role };
+  const hasFlags = STOCK_PERMS.some((k) => typeof role[k] === "boolean") || isScope(role.stockScope);
+  if (!hasFlags) {
+    // reuse resolveStockAccess so the LPB per-person widening of old roles is kept
+    const legacy = resolveStockAccess(role, who);
+    for (const k of STOCK_PERMS) out[k] = !!legacy?.perms[k];
+    out.stockScope = legacy?.scope ?? "own";
+    if (!legacy) out.accessStock = false;
+  } else if (typeof role.stockEditProduct !== "boolean") {
+    out.stockEditProduct = role.stockRestock === true;
+  }
+  delete out.stockRole;
+
+  for (const k of touched) {
+    if (deny(k)) out[k] = false;
+    else if (grant(k)) out[k] = true;
+  }
+  if (scope) out.stockScope = scope;
+  if (!isScope(out.stockScope)) out.stockScope = "own";
+  if (!deny("accessStock") && STOCK_PERMS.some((k) => grant(k) && out[k] === true)) out.accessStock = true;
+  return out;
+}
+
+/** HRM override doc of `uid`; any read error -> null (= role only, the old behaviour). */
+async function stockOverrideOf(uid: string): Promise<StockOverride | null> {
+  try {
+    const snap = await db().doc(`permissionOverrides/${uid}`).get();
+    return snap.exists ? (snap.data() as StockOverride) : null;
+  } catch (err) {
+    console.warn("[stock] permissionOverrides read failed — role only:", uid, err);
+    return null;
+  }
 }
 
 // Department names are HRM's (employees.department.department).
@@ -154,9 +226,13 @@ async function stockUserOf(req: CallableRequest): Promise<StockUser> {
   const emp = (await db().doc(`employees/${uid}`).get()).data() as HrmEmployee | undefined;
   if (!emp?.rolesUid || emp.resignedAt) throw new HttpsError("permission-denied", "ບໍ່ພົບຂໍ້ມູນພະນັກງານໃນ HRM");
   const roleDoc = (await db().doc(`roles/${emp.rolesUid}`).get()).data() ?? {};
-  const role = (roleDoc.role ?? {}) as Record<string, unknown>;
   const department = departmentOf(emp);
   const branch = stockBranchOf(emp);
+  // role + HRM per-person override (ສິດພິເສດລາຍຄົນ)
+  const role = applyStockOverride((roleDoc.role ?? {}) as Record<string, unknown>, await stockOverrideOf(uid), {
+    branch,
+    department,
+  });
   const access = resolveStockAccess(role, { branch, department });
   if (!access) throw new HttpsError("permission-denied", "Role ໃນ HRM ບໍ່ມີສິດລະບົບສາງ (accessStock)");
   const email = String(emp.email || req.auth?.token.email || "").toLowerCase();
@@ -313,6 +389,26 @@ async function recipients(stage: NotifyStage, branch: string, department: string
       if (department && departmentOf(e) !== department) continue;
       out.add(e.email.toLowerCase());
     }
+  }
+
+  // Per-person overrides can add or remove this stage for someone, whatever their role says.
+  try {
+    const ovSnap = await db().collection("permissionOverrides").get();
+    for (const ovDoc of ovSnap.docs) {
+      const ov = ovDoc.data() as StockOverride;
+      const e = (await db().doc(`employees/${ovDoc.id}`).get()).data() as HrmEmployee | undefined;
+      if (!e?.email || !e.rolesUid) continue;
+      const who = { branch: stockBranchOf(e), department: departmentOf(e) };
+      const baseRole = ((await db().doc(`roles/${e.rolesUid}`).get()).data()?.role ?? {}) as Record<string, unknown>;
+      const role = applyStockOverride(baseRole, ov, who);
+      if (role === baseRole) continue; // no stock override -> role decided above
+      const email = e.email.toLowerCase();
+      const inScope = !e.resignedAt && who.branch === branch && (!department || who.department === department);
+      if (inScope && resolveStockAccess(role, who)?.perms[perm]) out.add(email);
+      else out.delete(email);
+    }
+  } catch (err) {
+    console.warn("[stock] override recipients skipped:", err);
   }
   return [...out];
 }
@@ -597,10 +693,10 @@ export const stockCancel = onCall(CALLABLE, async (req) => {
   return { success: true };
 });
 
-/** stockRestock: create or edit a product (stock only on create). stockEditQty: may also set stock. */
+/** stockEditProduct: create or edit a product (no quantity). stockEditQty: may also set stock. */
 export const stockSaveProduct = onCall(CALLABLE, async (req) => {
   const u = await stockUserOf(req);
-  if (!u.perms.stockRestock && !u.perms.stockEditQty) throw new HttpsError("permission-denied", "ທ່ານບໍ່ມີສິດແກ້ໄຂສິນຄ້າ");
+  if (!u.perms.stockEditProduct && !u.perms.stockEditQty) throw new HttpsError("permission-denied", "ທ່ານບໍ່ມີສິດແກ້ໄຂສິນຄ້າ");
   const d = (req.data ?? {}) as Record<string, unknown>;
   const code = str(d.id, 100).trim();
   const name = str(d.name, 200).trim();
