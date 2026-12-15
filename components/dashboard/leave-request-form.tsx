@@ -94,7 +94,12 @@ import {
   buildHolidayDateKeySet,
 } from "@/services/officialHolidays";
 import { calcLeaveDuration, getMaxLeaveEndDate } from "@/lib/leave-duration";
-import { fetchPoliciesForGender, resolveEmployeePolicyLimit } from "@/services/policies";
+import {
+  fetchActivePolicies,
+  policyMatchesAudience,
+  policyMatchesGender,
+  resolveEmployeePolicyLimit,
+} from "@/services/policies";
 import {
   fetchActiveLegalBasis,
   legalBasisToReference,
@@ -109,6 +114,8 @@ import {
   UPLOAD_TRUNCATED_MESSAGE,
 } from "@/services/attachment-upload";
 import FileUpload from "@/components/fileUpload";
+import { useSignatureGate } from "@/hooks/use-signature-gate";
+import { signatureStamp } from "@/services/signature";
 
 type Period = "morning" | "afternoon";
 type LeaveTypeOption = {
@@ -236,6 +243,12 @@ export default function LeaveRequestForm() {
   const { user } = useAuth();
   const { submitLeaveRequest, leaveBalance } = useHRM();
   const loggedInUserUuid = user?.uid || user?.id || "";
+  const { ensureSignature, dialog: signatureGateDialog } =
+    useSignatureGate(loggedInUserUuid || undefined);
+  const requesterName =
+    [user?.firstNameLo || user?.firstName, user?.lastNameLo || user?.lastName]
+      .filter(Boolean)
+      .join(" ") || "";
   const departmentUuid =
     typeof user?.department === "object" ? user.department?.uuid : undefined;
   const workLocationUuid =
@@ -287,8 +300,10 @@ export default function LeaveRequestForm() {
   );
 
   const { data: policyRecords = [] } = useQuery({
-    queryKey: ["policies", "leave-types", user?.gender ?? null],
-    queryFn: () => fetchPoliciesForGender(user?.gender),
+    // Unfiltered — leaveTypeOptions applies the gender check itself, only for
+    // policies without an admin leaveBalance v2 doc.
+    queryKey: ["policies", "active"],
+    queryFn: fetchActivePolicies,
   });
 
   // Regulation clauses printed on the leave doc. Snapshotted onto the request
@@ -441,22 +456,25 @@ export default function LeaveRequestForm() {
         if (seen.has(value)) return null;
         seen.add(value);
 
-        // Employment-status-specific rule gates eligibility for everyone
-        // (even when a v2 balance doc exists — aggregateLeaveBalancesV2 only
-        // ever creates one for eligible policies in the first place).
-        const limit = resolveEmployeePolicyLimit(p, employmentStatus);
-        if (!limit.eligible) return null;
-
         // leaveBalance v2 doc (if the manual balance job has run for this
         // employee/policy/period) takes over the label and can hide the
-        // option when nothing's left — otherwise fall back to the resolved
-        // (employment-status-aware) static policy-limit label. Unlike
-        // PolicyList, unlimited/event policies stay selectable here — an
-        // employee still needs to be able to submit a request against them.
+        // option when nothing's left. The admin only creates one for policies
+        // the employee is eligible for (gender + employment status), so a doc
+        // means "offer it" even when the local gender/rule checks disagree —
+        // keeps this list in step with the admin's leave-days report. Without
+        // a doc, fall back to those local checks and the static policy-limit
+        // label. Unlike PolicyList, unlimited/event policies stay selectable
+        // here — an employee still needs to be able to submit against them.
         const balance =
           (p.uuid && leaveBalanceByPolicyUuid.get(p.uuid)) ||
           leaveBalanceByPolicyUuid.get(p.id) ||
           undefined;
+        const limit = resolveEmployeePolicyLimit(p, employmentStatus);
+        if (!balance) {
+          if (!policyMatchesGender(p, user?.gender)) return null;
+          if (!policyMatchesAudience(p, user)) return null;
+          if (!limit.eligible) return null;
+        }
         if (balance) {
           if (balance.remaining <= 0) return null;
           return {
@@ -498,6 +516,7 @@ export default function LeaveRequestForm() {
     personalRemaining,
     policyRecords,
     sickRemaining,
+    user?.gender,
   ]);
 
   const selectedPolicy = useMemo(
@@ -795,6 +814,8 @@ export default function LeaveRequestForm() {
 
   const handleCopyAutoSend = async () => {
     if (!selectedLeave) return;
+    const signature = await ensureSignature();
+    if (!signature) return;
     setIsCopySending(true);
     try {
       const {
@@ -818,6 +839,11 @@ export default function LeaveRequestForm() {
 
       await submitLeaveRequest({
         ...rest,
+        requesterSignature: signatureStamp(
+          signature,
+          loggedInUserUuid,
+          requesterName,
+        ),
         startPeriod: "afternoon",
         endPeriod: "afternoon",
         duration: newDuration ?? undefined,
@@ -879,6 +905,10 @@ export default function LeaveRequestForm() {
       toast.error("ກະລຸນາລະບຸລາຍລະອຽດໜ້າທີ່ອື່ນໆ");
       return;
     }
+
+    // The requester signs a new request; an edit keeps the original stamp.
+    const signature = editingLeave ? null : await ensureSignature();
+    if (!editingLeave && !signature) return;
 
     setIsSubmitting(true);
     try {
@@ -987,6 +1017,9 @@ export default function LeaveRequestForm() {
       await submitLeaveRequest(
         {
           leaveUserUuid: loggedInUserUuid || undefined,
+          requesterSignature: signature
+            ? signatureStamp(signature, loggedInUserUuid, requesterName)
+            : undefined,
           leaveImage: user?.profileImage || user?.photo3x4Url || null,
           leaveUserName: createdBy,
           leaveGender: user?.gender,
@@ -1938,6 +1971,8 @@ export default function LeaveRequestForm() {
             })()}
         </DialogContent>
       </Dialog>
+
+      {signatureGateDialog}
 
       {/* Success popup — shown instead of a toast after a request is submitted */}
       <Dialog open={showSuccessDialog} onOpenChange={setShowSuccessDialog}>

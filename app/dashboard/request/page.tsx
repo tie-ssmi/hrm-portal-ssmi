@@ -107,6 +107,7 @@ import "driver.js/dist/driver.css";
 // ** config / utils / types / hooks
 import { useAuth } from "@/lib/auth-context";
 import { db } from "@/lib/firebase";
+import { offsiteCountedDays } from "@/lib/offsite-work-days";
 import { logAudit, extractWorkLocationLog } from "@/services/audit-log";
 import {
   useUpcomingLeaves,
@@ -192,7 +193,7 @@ function FormsPageContent() {
     return {
       approvedOffsiteCount: approved.length,
       approvedOffsiteDays: approved.reduce(
-        (sum, d) => sum + (d.durationDays ?? 0),
+        (sum, d) => sum + offsiteCountedDays(d),
         0,
       ),
     };

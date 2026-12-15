@@ -61,9 +61,16 @@ import { useLateRankingForMonth } from "@/lib/use-late-ranking-queries";
 import type { EmploymentStatus, LeaveBalanceV2, LeaveRequest, PolicyRecord } from "@/lib/types";
 import type { OffsiteRequestDoc } from "@/types/workOutside";
 import { resolveEmployeeEmploymentStatus } from "@/lib/employment-status";
+import { offsiteCountedDays } from "@/lib/offsite-work-days";
 
 // ** services
-import { fetchPoliciesForGender, resolveEmployeePolicyLimit } from "@/services/policies";
+import {
+  fetchActivePolicies,
+  policyMatchesAudience,
+  policyMatchesGender,
+  resolveEmployeePolicyLimit,
+  type PolicyAudiencePerson,
+} from "@/services/policies";
 import { fetchCurrentLeaveBalancesV2 } from "@/services/leave-balances";
 
 const VISIBLE_COUNT = 3;
@@ -112,46 +119,54 @@ function PolicyList({
   usedByPolicy,
   employmentStatus,
   balanceByPolicy,
+  gender,
+  person,
 }: {
   policies: PolicyRecord[];
   usedByPolicy: Map<string, number>;
   employmentStatus: EmploymentStatus;
   balanceByPolicy: Map<string, LeaveBalanceV2>;
+  gender?: string | null;
+  person?: PolicyAudiencePerson | null;
 }) {
   const [open, setOpen] = useState(false);
 
   const applicable = policies
     .map((policy) => {
-      const limit = resolveEmployeePolicyLimit(policy, employmentStatus);
-      if (!limit.eligible) return null;
-      if (limit.limitType === "unlimited" || limit.limitType === "event") return null;
-
       // leaveBalance v2 doc (if the manual balance job has run for this
-      // employee/policy/period) is authoritative — it reflects any manual
-      // HR adjustment on top of the raw policy entitlement. Fall back to the
-      // naive policy-limit/approved-leave calc when no doc exists yet.
+      // employee/policy/period) is authoritative — the admin already applied
+      // gender + employment-status eligibility when it created the doc, and
+      // it reflects any manual HR adjustment. So a policy with a doc is always
+      // shown (same rows as the admin's leave-days report), even when the
+      // local gender/rule checks below would disagree. Fall back to the naive
+      // policy-limit/approved-leave calc only when no doc exists yet.
       const balance =
         (policy.uuid && balanceByPolicy.get(policy.uuid)) ||
         balanceByPolicy.get(policy.id);
 
-      if (balance) {
-        // Shown against the fixed entitlement rather than the adjustment-
-        // reduced `available`, folding adjustment (pre-digital-system used
-        // days, stored negative) and pending into "used" instead — this still
-        // lands on the same `remaining` as the admin panel:
-        // entitlement - (used + pending - adjustment) = available - used - pending = remaining
+      if (!balance) {
+        if (!policyMatchesGender(policy, gender)) return null;
+        if (!policyMatchesAudience(policy, person)) return null;
+        const limit = resolveEmployeePolicyLimit(policy, employmentStatus);
+        if (!limit.eligible) return null;
+        if (limit.limitType === "unlimited" || limit.limitType === "event") return null;
         return {
           policy,
-          total: balance.entitlement,
-          used: balance.used + balance.pending - balance.adjustment,
+          total: limit.limitDay ?? 0,
+          used:
+            usedByPolicy.get(policy.uuid ?? "") ?? usedByPolicy.get(policy.id) ?? 0,
         };
       }
 
+      // Shown against the fixed entitlement rather than the adjustment-
+      // reduced `available`, folding adjustment (pre-digital-system used
+      // days, stored negative) and pending into "used" instead — this still
+      // lands on the same `remaining` as the admin panel:
+      // entitlement - (used + pending - adjustment) = available - used - pending = remaining
       return {
         policy,
-        total: limit.limitDay ?? 0,
-        used:
-          usedByPolicy.get(policy.uuid ?? "") ?? usedByPolicy.get(policy.id) ?? 0,
+        total: balance.entitlement,
+        used: balance.used + balance.pending - balance.adjustment,
       };
     })
     .filter((row): row is { policy: PolicyRecord; total: number; used: number } => row !== null);
@@ -223,11 +238,17 @@ export default function DashboardPage() {
     [user],
   );
 
-  const { data: policies = [] } = useQuery({
-    queryKey: ["policies", "gender", user?.gender ?? null],
-    queryFn: () => fetchPoliciesForGender(user?.gender),
+  // All active policies (no gender filter) — PolicyList applies the gender
+  // check itself, only for policies without an admin leaveBalance v2 doc.
+  const { data: allPolicies = [] } = useQuery({
+    queryKey: ["policies", "active"],
+    queryFn: fetchActivePolicies,
     enabled: !!user,
   });
+  const policies = useMemo(
+    () => allPolicies.filter((p) => policyMatchesGender(p, user?.gender)),
+    [allPolicies, user?.gender],
+  );
 
   // all leaves for policy usage calculation
   const { data: userLeaves = [] } = useUserLeaves(user?.uuid);
@@ -317,7 +338,7 @@ export default function DashboardPage() {
 
   const offsiteDaysThisMonth = offsiteThisMonth
     .filter((r) => r.status === "approved")
-    .reduce((sum, r) => sum + (r.durationDays ?? 0), 0);
+    .reduce((sum, r) => sum + offsiteCountedDays(r), 0);
 
   const { lateThisMonth, notCheckInThisMonth, computedTotalFines } =
     useMemo(() => {
@@ -516,16 +537,18 @@ export default function DashboardPage() {
           </CardTitle>
         </CardHeader>
         <CardContent className="space-y-4">
-          {policies.length === 0 ? (
+          {allPolicies.length === 0 ? (
             <p className="text-muted-foreground py-2 text-center text-sm">
               ບໍ່ມີຂໍ້ມູນລາພັກ
             </p>
           ) : (
             <PolicyList
-              policies={policies}
+              policies={allPolicies}
               usedByPolicy={usedByPolicy}
               employmentStatus={employmentStatus}
               balanceByPolicy={balanceByPolicy}
+              gender={user?.gender}
+              person={user}
             />
           )}
         </CardContent>

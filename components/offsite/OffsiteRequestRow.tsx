@@ -5,6 +5,7 @@ import { MoreHorizontal, Eye, Pencil, X } from 'lucide-react'
 
 // ** shared components
 import { Button } from '@/components/ui/button'
+import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar'
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -28,21 +29,31 @@ interface Props {
   onCancel: (doc: OffsiteRequestDoc) => void
 }
 
-function AvatarGroup({ names, total }: { names: string[]; total: number }) {
-  const shown = names.slice(0, 3)
+type TeammateAvatar = { uid?: string; fullNameLo?: string; fullNameEn?: string; photoUrl?: string }
+
+// Teammate count: teammateTitle (set at submission), falling back to the array length
+function teammateCount(doc: OffsiteRequestDoc): number {
+  return doc.teammateTitle ?? doc.teammate?.length ?? 0
+}
+
+function AvatarGroup({ people, total }: { people: TeammateAvatar[]; total: number }) {
+  const shown = people.slice(0, 3)
   const extra = total - shown.length
   return (
     <div className="flex items-center -space-x-1.5">
-      {shown.map((name, i) => {
-        const initials = name.split(' ').map((w) => w[0]).join('').slice(0, 2).toUpperCase()
+      {shown.map((p, i) => {
+        const name = p.fullNameLo || p.fullNameEn || ''
         return (
-          <div
-            key={i}
+          <Avatar
+            key={p.uid ?? i}
             title={name}
-            className="w-6 h-6 rounded-full bg-primary/10 text-primary flex items-center justify-center text-[10px] font-semibold ring-1 ring-background shrink-0"
+            className="w-6 h-6 ring-1 ring-background shrink-0"
           >
-            {initials}
-          </div>
+            <AvatarImage src={p.photoUrl} alt={name} className="object-cover" />
+            <AvatarFallback className="bg-primary/10 text-primary text-[10px] font-semibold">
+              {(name || '?').charAt(0)}
+            </AvatarFallback>
+          </Avatar>
         )
       })}
       {extra > 0 && (
@@ -62,7 +73,8 @@ export function OffsiteRequestRow({ doc, currentUid, onView, onEdit, onCancel }:
   // approver has decided (see hasNoOffsiteDecisionYet).
   const canCancel = isOwner && doc.status === 'pending'
   const canEdit = canCancel && hasNoOffsiteDecisionYet(doc.approvals)
-  const allNames = [doc.requester.fullNameLo, ...doc.teammate.map((t) => t.fullNameLo)]
+  const teammates = doc.teammate ?? []
+  const count = teammateCount(doc)
 
   return (
     <tr className="border-b border-border hover:bg-muted/40 transition-colors">
@@ -109,8 +121,8 @@ export function OffsiteRequestRow({ doc, currentUid, onView, onEdit, onCancel }:
       {/* participants */}
       <td className="px-3 py-3 align-middle">
         <div className="flex flex-col gap-1">
-          <AvatarGroup names={allNames} total={doc.participantCount} />
-          <span className="text-xs text-muted-foreground">{doc.participantCount} ຄົນ</span>
+          {teammates.length > 0 && <AvatarGroup people={teammates} total={count} />}
+          <span className="text-xs text-muted-foreground">{count} ຄົນ</span>
         </div>
       </td>
 
@@ -235,7 +247,12 @@ export function OffsiteRequestCard({ doc, currentUid, onView, onEdit, onCancel }
 
       <div className="flex items-center justify-between text-xs text-muted-foreground">
         <span>{formatDateRange(doc.startDate, doc.endDate)}</span>
-        <span>{doc.participantCount} ຄົນ</span>
+        <span className="flex items-center gap-1.5">
+          {(doc.teammate?.length ?? 0) > 0 && (
+            <AvatarGroup people={doc.teammate} total={teammateCount(doc)} />
+          )}
+          {teammateCount(doc)} ຄົນ
+        </span>
       </div>
     </div>
   )

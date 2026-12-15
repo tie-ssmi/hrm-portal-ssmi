@@ -251,6 +251,10 @@ export const DOC_KEY_FIELD = {
   coordinators: 'trainingInfo',
   documentChecklist: 'documentChecklist',
   notes: 'notes',
+  // Written outside buildContentFields (see lib/offsite-work-days.ts); listed
+  // so an edit that switches to overtime deletes them.
+  workDates: 'dates',
+  workingDays: 'dates',
 } as const satisfies Record<string, FieldKey>
 
 export type ContentDocKey = keyof typeof DOC_KEY_FIELD

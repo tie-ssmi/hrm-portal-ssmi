@@ -52,6 +52,8 @@ import {
   type OffsiteApprover,
 } from "@/services/offsite-approval";
 import { updateOffsiteApproval } from "@/services/workOutside";
+import { useSignatureGate } from "@/hooks/use-signature-gate";
+import { signatureStamp } from "@/services/signature";
 
 export default function ApprovePage() {
   return <ApprovePageContent />;
@@ -64,6 +66,10 @@ function ApprovePageContent() {
 
   // ── ຂໍ້ມູນ user ແລະ ສິດອະນຸມັດ ──────────────────────────────────────────────
   const loggedInUserUuid = user?.uid || user?.id || "";
+  const { ensureSignature, dialog: signatureGateDialog } = useSignatureGate(
+    loggedInUserUuid || undefined,
+    "approve",
+  );
   const departmentUuid =
     typeof user?.department === "object"
       ? (user.department as { uuid?: string })?.uuid
@@ -325,6 +331,11 @@ function ApprovePageContent() {
         .filter(Boolean)
         .join(" ") || loggedInUserUuid;
 
+    // Approving signs the step; rejecting carries no signature.
+    const signature =
+      offsiteAction === "approve" ? await ensureSignature() : null;
+    if (offsiteAction === "approve" && !signature) return;
+
     setIsProcessingOffsite(true);
     try {
       await updateOffsiteApproval({
@@ -332,6 +343,9 @@ function ApprovePageContent() {
         decision: offsiteAction === "approve" ? "approved" : "rejected",
         approver: offsiteApprover,
         reviewedBy,
+        signature: signature
+          ? signatureStamp(signature, loggedInUserUuid, reviewedBy)
+          : undefined,
         // The requester's rejection email shows this; the list used to send none.
         rejectReason:
           offsiteAction === "reject"
@@ -388,6 +402,9 @@ function ApprovePageContent() {
       return;
     }
 
+    const signature = await ensureSignature();
+    if (!signature) return;
+
     setIsApproving(true);
     try {
       await updateLeaveApproval({
@@ -396,6 +413,7 @@ function ApprovePageContent() {
         decision: "approved",
         reviewedBy,
         reviewedByUid: loggedInUserUuid,
+        signature: signatureStamp(signature, loggedInUserUuid, reviewedBy),
         actorRoleUuid: user?.rolesUid,
         actorRoleName: user?.rolesName,
         workLocation: extractWorkLocationLog(user?.workLocation),
@@ -612,6 +630,7 @@ function ApprovePageContent() {
           />
         </TabsContent>
       </Tabs>
+      {signatureGateDialog}
     </div>
   );
 }

@@ -47,6 +47,9 @@ rules_version = '2';
 //   - attendanceOT match block (read: signed-in, write: Cloud Function only)
 //   - isLeaveApprover() also accepts role.midManageLeave
 //
+// CHANGED 2026-12-03 — ສິດລາຍຄົນ (role + override): myPerms() + permissionOverrides /
+//   effectivePermissions. ບໍ່ມີ override ຫຼື eff doc ບໍ່ທັນສະໄໝ → ສິດ role ຄືເກົ່າ.
+//
 // CHANGED 2026-12-01 — workOutside: a department head in scope may edit a
 //   request until HR / manager decides (was: only the head who had approved);
 //   each such edit must write a workOutsideEditHistory entry (new collection).
@@ -74,6 +77,41 @@ service cloud.firestore {
       return request.auth != null;
     }
 
+    // ==========================================================
+    // ສິດ: role + ສິດລາຍຄົນ (override) — functions/src/permission-overrides.ts
+    //   permissionOverrides/{uid}  HR ຂຽນ (grants/denies + version)
+    //   effectivePermissions/{uid} Cloud Function ຂຽນ (base = role ຕອນຄຳນວນ, perms = ຜົນລວມ)
+    // ໃຊ້ eff.perms ສະເພາະເມື່ອ "ທັນສະໄໝ" ທຸກຂໍ້: base == role ປັດຈຸບັນ, version == override ປັດຈຸບັນ,
+    // ຍັງບໍ່ເລີຍ validUntil. ຂໍ້ໃດບໍ່ຜ່ານ (ບໍ່ມີ override / trigger ຍັງບໍ່ຮັນ / ລົ້ມເຫຼວ / ໝົດອາຍຸ)
+    // → FALLBACK = ສິດ role ຄືເກົ່າ 100% (ບໍ່ເຄີຍໃຊ້ສິດເກົ່າທີ່ຄ້າງ).
+    // key ທີ່ລັອກ (loginAdmin, isIT, LPB, approve*, highManage*, timer …) override ບໍ່ໄດ້ —
+    // helper ທີ່ໃຊ້ແຕ່ key ເຫຼົ່ານັ້ນ (isAdmin/isHeadOfDep/isLPB/isIT/stockRole) ຈຶ່ງອ່ານ role ໂດຍກົງຄືເກົ່າ.
+    // ==========================================================
+    function rolePerms() {
+      let emp = get(/databases/$(database)/documents/employees/$(request.auth.uid)).data;
+      let rolesUid = emp.get('rolesUid', null);
+      return rolesUid == null
+        ? {}
+        : get(/databases/$(database)/documents/roles/$(rolesUid)).data.get('role', {});
+    }
+
+    function myPerms() {
+      let effPath = /databases/$(database)/documents/effectivePermissions/$(request.auth.uid);
+      let ovPath = /databases/$(database)/documents/permissionOverrides/$(request.auth.uid);
+      let base = rolePerms();
+      return exists(effPath) && exists(ovPath)
+          && get(effPath).data.get('base', null) == base
+          && get(effPath).data.get('version', -1) == get(ovPath).data.get('version', -2)
+          && (get(effPath).data.get('validUntil', null) == null
+              || request.time < get(effPath).data.validUntil)
+        ? get(effPath).data.get('perms', {})
+        : base;
+    }
+
+    function myPerm(key) {
+      return isSignedIn() && myPerms().get(key, false) == true;
+    }
+
     function isAdmin() {
       let emp = get(/databases/$(database)/documents/employees/$(request.auth.uid)).data;
       let rolesUid = emp.get('rolesUid', null);
@@ -92,18 +130,16 @@ service cloud.firestore {
 
     // Approver for workOutside/offsite requests
     function isApprover() {
-      let emp = get(/databases/$(database)/documents/employees/$(request.auth.uid)).data;
-      let rolesUid = emp.get('rolesUid', null);
+      let p = myPerms();
       return isSignedIn()
-        && rolesUid != null
         && (
-          get(/databases/$(database)/documents/roles/$(rolesUid)).data.role.manageOffsite == true
-          || get(/databases/$(database)/documents/roles/$(rolesUid)).data.role.highManageOffsite == true
-          || get(/databases/$(database)/documents/roles/$(rolesUid)).data.role.approveDepartment == true
+          p.get('manageOffsite', false) == true
+          || p.get('highManageOffsite', false) == true
+          || p.get('approveDepartment', false) == true
           // approveBranch approves offsite for every department in its branch
           // (CLAUDE.md). Without it a role holding only approveBranch saw the
           // approve buttons in the portal but every write was permission-denied.
-          || get(/databases/$(database)/documents/roles/$(rolesUid)).data.role.approveBranch == true
+          || p.get('approveBranch', false) == true
         );
     }
 
@@ -117,16 +153,84 @@ service cloud.firestore {
 
     // Approver for leave requests — separate permission set from offsite
     function isLeaveApprover() {
-      let emp = get(/databases/$(database)/documents/employees/$(request.auth.uid)).data;
-      let rolesUid = emp.get('rolesUid', null);
+      let p = myPerms();
       return isSignedIn()
-        && rolesUid != null
         && (
-          get(/databases/$(database)/documents/roles/$(rolesUid)).data.role.manageLeave == true
-          || get(/databases/$(database)/documents/roles/$(rolesUid)).data.role.midManageLeave == true
-          || get(/databases/$(database)/documents/roles/$(rolesUid)).data.role.highManageLeave == true
-          || get(/databases/$(database)/documents/roles/$(rolesUid)).data.role.approveDepartment == true
+          p.get('manageLeave', false) == true
+          || p.get('midManageLeave', false) == true
+          || p.get('highManageLeave', false) == true
+          || p.get('approveDepartment', false) == true
         );
+    }
+
+    // ── ລາຍເຊັນ (signatures, 2026-12) ───────────────────────────────────────
+    // ຮູບລາຍເຊັນຢູ່ Storage signatures/{uid}/{signatureId}.png (storage.rules: ສ້າງໄດ້ຢ່າງດຽວ,
+    // ສະເພາະເຈົ້າຂອງ). employees/{uid}.signature ຊີ້ໄປຫາໄຟລ໌ປັດຈຸບັນ; ຄຳຂໍ/ຂັ້ນອະນຸມັດເກັບ
+    // ສຳເນົາ { path, signedAt, ... } ຕອນເຊັນ → ປ່ຽນລາຍເຊັນພາຍຫຼັງ ບໍ່ກະທົບເອກະສານເກົ່າ.
+
+    // adminSettings/employeeSelfEdit — ບໍ່ມີ doc = ເປີດ (ຄືກັບ portal fetchEmployeeSelfEditEnabled)
+    function selfEditEnabled() {
+      let path = /databases/$(database)/documents/adminSettings/employeeSelfEdit;
+      return !exists(path) || get(path).data.get('enabled', true) != false;
+    }
+
+    // ລາຍເຊັນທີ່ຂຽນໄດ້ຕ້ອງເປັນໄຟລ໌ຂອງຄົນທີ່ກຳລັງ login — ກັນເອົາລາຍເຊັນຂອງຄົນອື່ນມາໃສ່
+    function isOwnSignature(sig) {
+      return sig is map
+        && sig.get('path', null) is string
+        && sig.path.matches('signatures/' + request.auth.uid + '/[A-Za-z0-9_-]+[.]png');
+    }
+
+    // approvals ເປັນ list (doc ເກົ່າບາງອັນອາດເປັນ map → ບໍ່ກວດ)
+    function approvalSignatureAt(list, i) {
+      return list is list && list.size() > i && list[i] is map
+        ? list[i].get('signature', null)
+        : null;
+    }
+
+    // ຂັ້ນ i: ລາຍເຊັນບໍ່ປ່ຽນ ຫຼື ເປັນຂອງຄົນທີ່ກຳລັງຂຽນ
+    function approvalSignatureOk(before, after, i) {
+      let sig = approvalSignatureAt(after, i);
+      return sig == null || sig == approvalSignatureAt(before, i) || isOwnSignature(sig);
+    }
+
+    // ໃຊ້ກັບ leaves / workOutside update — ເພີ່ມເປັນເງື່ອນໄຂ AND ບໍ່ປ່ຽນສິດເດີມ
+    function signaturesOkOnUpdate() {
+      let before = resource.data.get('approvals', []);
+      let after = request.resource.data.get('approvals', []);
+      let requesterSig = request.resource.data.get('requesterSignature', null);
+      return approvalSignatureOk(before, after, 0)
+        && approvalSignatureOk(before, after, 1)
+        && approvalSignatureOk(before, after, 2)
+        && (requesterSig == null
+          || requesterSig == resource.data.get('requesterSignature', null)
+          || isOwnSignature(requesterSig));
+    }
+
+    function signaturesOkOnCreate() {
+      let requesterSig = request.resource.data.get('requesterSignature', null);
+      return requesterSig == null || isOwnSignature(requesterSig);
+    }
+
+    // leaves create: ລາຍເຊັນຜູ້ສະເໜີ ເປັນຂອງຄົນສ້າງເອງ, ຫຼື (ລາແທນ) ເປັນລາຍເຊັນ
+    // ປັດຈຸບັນຂອງຜູ້ລາ — ຕ້ອງກົງກັບ employees/{leaveUserUuid}.signature.path
+    function leaveRequesterSignatureOk() {
+      let sig = request.resource.data.get('requesterSignature', null);
+      let leaveUid = request.resource.data.get('leaveUserUuid', '');
+      return sig == null || isOwnSignature(sig)
+        || (sig is map
+          && leaveUid is string && leaveUid != ''
+          && sig.get('signerUid', null) == leaveUid
+          && sig.get('path', null) is string
+          && get(/databases/$(database)/documents/employees/$(leaveUid)).data.get('signature', {}).get('path', null) == sig.path);
+    }
+
+    // employees/{uid}.signature ດ້ວຍຕົນເອງ: ຕັ້ງຄັ້ງທຳອິດໄດ້ສະເໝີ (pad ຕອນສົ່ງຄຳຂໍ/ອະນຸມັດ);
+    // ປ່ຽນລາຍເຊັນທີ່ມີແລ້ວ ໄດ້ສະເພາະເມື່ອເປີດສິດແກ້ໄຂຂໍ້ມູນສ່ວນຕົວ. ລຶບເອງບໍ່ໄດ້.
+    function employeeSignatureOk() {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(['signature'])
+        || (isOwnSignature(request.resource.data.get('signature', null))
+          && (resource.data.get('signature', null) == null || selfEditEnabled()));
     }
 
     // workOutside helpers — operate on the current document (resource)
@@ -155,14 +259,10 @@ service cloud.firestore {
 
     // HR / manager side of offsite (admin app) — unrestricted update, as before.
     function isOffsiteManager() {
-      let emp = get(/databases/$(database)/documents/employees/$(request.auth.uid)).data;
-      let rolesUid = emp.get('rolesUid', null);
-      let role = rolesUid != null
-        ? get(/databases/$(database)/documents/roles/$(rolesUid)).data.role
-        : {};
+      let p = myPerms();
       return isSignedIn()
-        && (role.get('manageOffsite', false) == true
-          || role.get('highManageOffsite', false) == true);
+        && (p.get('manageOffsite', false) == true
+          || p.get('highManageOffsite', false) == true);
     }
 
     // Portal department head (approveDepartment / approveBranch).
@@ -265,11 +365,7 @@ service cloud.firestore {
     // ກົງກັບ LEGACY_PERMISSION_FALLBACKS ໃນ frontend helpers/permission.ts.
     // ມີ key ແລ້ວ → key ຕ້ອງເປັນ true (legacy ບໍ່ມີຜົນ — ເອົາສິດອອກໄດ້ແທ້)
     function rolePermOr(key, legacy) {
-      let emp = get(/databases/$(database)/documents/employees/$(request.auth.uid)).data;
-      let rolesUid = emp.get('rolesUid', null);
-      let role = rolesUid != null
-        ? get(/databases/$(database)/documents/roles/$(rolesUid)).data.get('role', {})
-        : {};
+      let role = myPerms();
       return isSignedIn()
         && (role.get(key, null) == null ? legacy : role.get(key, false) == true);
     }
@@ -281,11 +377,7 @@ service cloud.firestore {
 
     // HR permission for employee_movements + employees writes made on behalf of others
     function isEmployeeManager() {
-      let emp = get(/databases/$(database)/documents/employees/$(request.auth.uid)).data;
-      let rolesUid = emp.get('rolesUid', null);
-      return isSignedIn()
-        && rolesUid != null
-        && get(/databases/$(database)/documents/roles/$(rolesUid)).data.role.manageEmployee == true;
+      return myPerm('manageEmployee');
     }
 
     // ==========================================================
@@ -328,6 +420,7 @@ service cloud.firestore {
                    'statusHistory', 'isActive', 'hireDate', 'managerUid', 'workCalendarId',
                    'workDays', 'excludeFromReports'
                  ])
+            && employeeSignatureOk()
           )
         );
       allow delete: if false;
@@ -396,6 +489,86 @@ service cloud.firestore {
     match /roles/{roleId} {
       allow read: if isSignedIn();
       allow write: if isAdmin();
+    }
+
+    // ==========================================================
+    // userRoles — mirrors employees/{uid}.rolesUid (written by a Cloud
+    // Function, client write stays denied). Self-read only: needed by
+    // lib/employees.ts fetchUserRoleId() for client-side role/UI gating.
+    // Doesn't affect server-side authorization — none of the helper
+    // functions above consult this collection, they all resolve rolesUid
+    // straight off employees/{uid}, so this doesn't open any privilege-
+    // escalation path.
+    // ==========================================================
+    match /userRoles/{uid} {
+      allow read: if isSignedIn() && uid == request.auth.uid;
+      allow write: if false;
+    }
+
+    // ==========================================================
+    // department
+    // ==========================================================
+    match /department/{docId} {
+      allow read, create, update: if isSignedIn();
+      allow delete: if false;
+    }
+
+    // ==========================================================
+    // workLocation (singular) — actual collection name used in code
+    // workLocations (plural)  — NOT currently queried anywhere; kept as a
+    //                           placeholder until/if the name is migrated
+    // ==========================================================
+    match /workLocation/{docId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    match /workLocations/{docId} {
+      allow read: if isSignedIn();
+      allow write: if isAdmin();
+    }
+
+    // ==========================================================
+    // ສິດລາຍຄົນ — ເບິ່ງ helper myPerms() ຂ້າງເທິງ
+    // ຂຽນໄດ້: ຜູ້ມີ manageRole (ຈາກ role — key ນີ້ລັອກ) ແລະ ແກ້ຂອງຕົນເອງບໍ່ໄດ້.
+    // ສິດສາງ (accessStock / stock*) + stockScope ກຳນົດລາຍຄົນໄດ້ (2026-12-03) — stock.ts / ssmi-service ອ່ານ override ນຳ
+    // ຫ້າມລົບ (ລ້າງ grants/denies ແທນ) — version ຕ້ອງເພີ່ມຕໍ່ເນື່ອງ ບໍ່ດັ່ງນັ້ນ eff doc ເກົ່າອາດ
+    // ກົງ version ຂອງ doc ທີ່ສ້າງໃໝ່. LOCKED ຕ້ອງກົງກັບ LOCKED_OVERRIDE_KEYS (frontend + functions)
+    // ==========================================================
+    function isValidPermissionOverride(uid) {
+      let d = request.resource.data;
+      let locked = [
+        'loginAdmin', 'manageRole', 'isIT', 'LPB',
+        'approveDepartment', 'approveBranch', 'highManageLeave', 'highManageOffsite',
+        'housekeeper', 'CLive', 'secretaty',
+        'stockScope', 'stockRole', 'accessTimer', 'seeAllDepartment', 'accessAdmin', 'manageTimer'
+      ];
+      // stockScope = ຂອບເຂດສາງລາຍຄົນ (ຄ່າດຽວ ບໍ່ແມ່ນ ✓/✗)
+      let sc = d.get('stockScope', null);
+      return d.keys().hasOnly(['uid', 'grants', 'denies', 'stockScope', 'version', 'updatedAt', 'updatedBy', 'updatedByUid'])
+        && d.uid == uid
+        && d.grants is map && d.denies is map
+        && !d.grants.keys().hasAny(locked)
+        && !d.denies.keys().hasAny(locked)
+        && (sc == null || (sc is map && sc.get('value', '') in ['own', 'department', 'branch', 'all']))
+        && d.version is int
+        && d.version == (resource == null ? 1 : resource.data.get('version', 0) + 1);
+    }
+
+    match /permissionOverrides/{uid} {
+      allow read: if isSignedIn()
+        && (request.auth.uid == uid || myPerm('viewRole') || myPerm('manageRole'));
+      allow create, update: if myPerm('manageRole')
+        && request.auth.uid != uid
+        && isValidPermissionOverride(uid);
+      allow delete: if false;
+    }
+
+    // Cloud Function (Admin SDK) ຂຽນເທົ່ານັ້ນ
+    match /effectivePermissions/{uid} {
+      allow read: if isSignedIn()
+        && (request.auth.uid == uid || myPerm('viewRole') || myPerm('manageRole'));
+      allow write: if false;
     }
 
     // ==========================================================
@@ -526,7 +699,7 @@ service cloud.firestore {
       allow create: if isSignedIn() && (
         request.resource.data.leaveUserUuid == request.auth.uid
         || isHeadOfDep()
-      );
+      ) && leaveRequesterSignatureOk();
 
       // 3. ສິດການແກ້ໄຂ:
       //    - ເຈົ້າໂຕ ຫຼື ຫົວໜ້າພະແນກ (ແກ້ໄຂເອກະສານ/ຍົກເລີກ)
@@ -537,7 +710,7 @@ service cloud.firestore {
         || isHeadOfDep()
         || isAdmin()
         || isLeaveApprover()
-      );
+      ) && signaturesOkOnUpdate();
 
       // 4. ສິດການລຶບ: ມີແຕ່ Admin ເທົ່ານັ້ນ
       allow delete: if isAdmin();
@@ -588,9 +761,11 @@ service cloud.firestore {
         && request.resource.data.createdByUid == request.auth.uid
         && request.resource.data.requester.uid == request.auth.uid
         && request.auth.uid in request.resource.data.participantIds
-        && request.resource.data.status == 'pending';
+        && request.resource.data.status == 'pending'
+        && signaturesOkOnCreate();
 
       allow update: if isSignedIn()
+        && signaturesOkOnUpdate()
         && (
           (isWorkOutsideOwner() && resource.data.status == 'pending' && (
             // Edit — only before any approver has decided, and never the
@@ -804,11 +979,7 @@ service cloud.firestore {
     // ==========================================================
     // ສິດຈາກ role (role-management/form.tsx) — role ທີ່ບໍ່ມີ key = false
     function hasRolePerm(key) {
-      let emp = get(/databases/$(database)/documents/employees/$(request.auth.uid)).data;
-      let rolesUid = emp.get('rolesUid', null);
-      return isSignedIn()
-        && rolesUid != null
-        && get(/databases/$(database)/documents/roles/$(rolesUid)).data.role.get(key, false) == true;
+      return myPerm(key);
     }
 
     // ຈັດການ = ເບິ່ງໄດ້ນຳ (ກົງກັບ frontend helpers/permission.ts)

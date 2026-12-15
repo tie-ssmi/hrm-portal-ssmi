@@ -38,6 +38,7 @@ import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import ProfileSkeleton from "@/components/skeletons/profileSkeleton";
+import { MySignatureCard } from "@/components/signature/my-signature-card";
 import { NumberFormatter } from "@/components/formatNumber";
 import { formatDateLao, formatDateMonthLao } from "@/components/laoDate";
 import {
@@ -664,6 +665,11 @@ export default function ProfilePage() {
           </div>
         </CardContent>
       </Card>
+
+      {/* Signature (2026-12) — used on requests and approvals */}
+      {firebaseUser?.uid && (
+        <MySignatureCard uid={firebaseUser.uid} selfEditEnabled={selfEditEnabled} />
+      )}
 
       {/* Employment information */}
       <Card>

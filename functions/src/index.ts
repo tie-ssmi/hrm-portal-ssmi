@@ -3217,3 +3217,6 @@ async function submitDraftFor(formRef: admin.firestore.DocumentReference, uid: s
 
 // SSMI Stock (portal) — see stock.ts
 export * from "./stock";
+
+// SSMI Service Timer sign-in bridge — see timer.ts
+export * from "./timer";

@@ -10,6 +10,10 @@ export type OffsiteRequestLike = {
   status?: string;
   startDate?: string; // YYYY-MM-DD
   endDate?: string; // YYYY-MM-DD
+  // Days worked, written since 2026-12 (lib/offsite-work-days.ts in the
+  // portal). When present, check-in is allowed only on these days — a rest
+  // day ticked "ບໍ່ໄລ່ອັດຕາກິນ" is left out. Older docs: every day of the range.
+  workDates?: string[];
   createdByUid?: string;
   requester?: { uid?: string } | null;
   participantIds?: (string | { uid?: string } | null)[];
@@ -23,8 +27,16 @@ function isOnRequest(r: OffsiteRequestLike, uid: string): boolean {
   return !!r.teammate?.some((t) => t?.uid === uid);
 }
 
+function coversDay(r: OffsiteRequestLike, isoDate: string): boolean {
+  if (!r.startDate || isoDate < r.startDate || isoDate > (r.endDate || r.startDate)) {
+    return false;
+  }
+  return Array.isArray(r.workDates) ? r.workDates.includes(isoDate) : true;
+}
+
 // An approved offsite request (any type except overtime, which has its own
-// attendanceOT flow) that covers `isoDate` and lists `uid` in teammate, or null.
+// attendanceOT flow) that has `isoDate` as a work day and lists `uid` in
+// teammate, or null.
 export function pickTodayOffsiteRequest<T extends OffsiteRequestLike>(
   requests: T[],
   uid: string,
@@ -35,9 +47,7 @@ export function pickTodayOffsiteRequest<T extends OffsiteRequestLike>(
       (r) =>
         r.formType !== "overtime" &&
         r.status === "approved" &&
-        !!r.startDate &&
-        r.startDate <= isoDate &&
-        isoDate <= (r.endDate || r.startDate) &&
+        coversDay(r, isoDate) &&
         isOnRequest(r, uid),
     ) ?? null
   );

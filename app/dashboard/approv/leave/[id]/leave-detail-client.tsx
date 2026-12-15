@@ -49,6 +49,8 @@ import type { LeaveApprovalStep, LeaveApproverRole } from "@/lib/types";
 // ** services
 import { fetchLeaveById, updateLeaveApproval } from "@/services/leaves";
 import { extractWorkLocationLog } from "@/services/audit-log";
+import { useSignatureGate } from "@/hooks/use-signature-gate";
+import { signatureStamp } from "@/services/signature";
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -212,6 +214,10 @@ export default function LeaveDetailClient({ leaveId }: { leaveId?: string }) {
   const searchParams = useSearchParams();
   const queryClient = useQueryClient();
   const { user } = useAuth();
+  const { ensureSignature, dialog: signatureGateDialog } = useSignatureGate(
+    user?.uid || user?.id || undefined,
+    "approve",
+  );
 
   const id = leaveId || searchParams.get("id") || "";
 
@@ -295,6 +301,8 @@ export default function LeaveDetailClient({ leaveId }: { leaveId?: string }) {
 
   const handleConfirmApprove = async () => {
     if (!leave || !confirmChecked) return;
+    const signature = await ensureSignature();
+    if (!signature) return;
     setIsSubmitting(true);
     try {
       await updateLeaveApproval({
@@ -303,6 +311,7 @@ export default function LeaveDetailClient({ leaveId }: { leaveId?: string }) {
         decision: "approved",
         reviewedBy,
         reviewedByUid,
+        signature: signatureStamp(signature, reviewedByUid, reviewedBy),
         actorRoleUuid: user?.rolesUid,
         actorRoleName: user?.rolesName,
         workLocation: extractWorkLocationLog(user?.workLocation),
@@ -663,6 +672,7 @@ export default function LeaveDetailClient({ leaveId }: { leaveId?: string }) {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+      {signatureGateDialog}
     </>
   );
 }

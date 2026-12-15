@@ -73,6 +73,20 @@ service firebase.storage {
       allow write: if signedIn() && maxMB(2) && isImage();
     }
 
+    // ລາຍເຊັນ (2026-12): PNG 600×200 ທີ່ສ້າງໃນ browser — ສ້າງໄດ້ຢ່າງດຽວ ສະເພາະເຈົ້າຂອງ, ຫ້າມ
+    // ຂຽນທັບ/ລຶບ ເພື່ອໃຫ້ເອກະສານທີ່ເຊັນແລ້ວ ຍັງຊີ້ໄປຫາຮູບເດີມໄດ້ສະເໝີ. ສິດ "ປ່ຽນລາຍເຊັນ"
+    // (employeeSelfEdit) ກວດໃນ firestore.rules ຕອນຂຽນ employees/{uid}.signature — ໄຟລ໌ທີ່ອັບໂຫຼດ
+    // ແຕ່ບໍ່ໄດ້ຖືກຊີ້ ບໍ່ຂຶ້ນໃນເອກະສານໃດ.
+    match /signatures/{uid}/{file} {
+      allow read: if signedIn();
+      allow create: if signedIn()
+        && request.auth.uid == uid
+        && file.matches('[A-Za-z0-9_-]+[.]png')
+        && request.resource.contentType == 'image/png'
+        && request.resource.size < 200 * 1024;
+      allow update, delete: if false;
+    }
+
     // Deny everything else (stock-proofs/** is written by Cloud Functions only)
     match /{allPaths=**} {
       allow read, write: if false;

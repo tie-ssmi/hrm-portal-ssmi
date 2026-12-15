@@ -143,6 +143,12 @@ export default function OffsiteRequestDetailPage() {
         <span className="bg-muted text-muted-foreground rounded-full px-2 py-0.5 text-xs font-medium">
           {record.durationDays} ມື້
         </span>
+        {/* ບໍ່ລວມມື້ພັກທີ່ຕິດ "ບໍ່ໄລ່ອັດຕາກິນ" — ເບິ່ງ lib/offsite-work-days.ts */}
+        {record.workingDays != null && (
+          <span className="bg-muted text-muted-foreground rounded-full px-2 py-0.5 text-xs font-medium">
+            ໄລ່ອັດຕາກິນ {record.workingDays} ມື້
+          </span>
+        )}
       </div>
 
       <Separator />
@@ -200,7 +206,14 @@ export default function OffsiteRequestDetailPage() {
             <div className="space-y-3">
               {record.scheduleDetails.map((day, i) => (
                 <div key={i} className="rounded-lg border p-3">
-                  <p className="text-sm font-semibold">{day.date}</p>
+                  <p className="text-sm font-semibold">
+                    {day.date}
+                    {day.noMealAllowance && (
+                        <span className="bg-muted text-muted-foreground ml-2 rounded px-1.5 py-0.5 text-xs font-medium">
+                          ບໍ່ໄລ່ອັດຕາກິນ
+                        </span>
+                      )}
+                  </p>
                   <div className="mt-2 space-y-2">
                     {day.timeline.map((entry, j) => (
                       <div key={j} className="flex gap-3 text-sm">
@@ -241,7 +254,7 @@ export default function OffsiteRequestDetailPage() {
                     )}
                   </span>
                   <span className="text-muted-foreground text-xs">
-                    {t.position}
+                    {t.jobTitleLo || t.jobTitle || t.position}
                   </span>
                 </div>
               ))}

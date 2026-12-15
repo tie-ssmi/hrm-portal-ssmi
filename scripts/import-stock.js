@@ -26,6 +26,20 @@
  *          and store the Storage download URLs instead of Drive links. The uuid is
  *          derived from the Drive file id, so re-runs reuse files instead of re-uploading.
  *
+ * --since YYYY-MM-DD [--until YYYY-MM-DD]  CATCH-UP mode, for requests made in the old
+ *          system AFTER the switch-over (e.g. someone still used the old Web App):
+ *          only Requests dated in that range (Vientiane dates, inclusive) are copied;
+ *          products, logs and feedback are NOT touched; a req_id that already exists in
+ *          Firestore is skipped (never overwritten). Because the old system only changed
+ *          the sheet, stock in Firestore is adjusted like the new system would have:
+ *            Completed (withdraw) -> stock - qty,  Restock (approved restock) -> stock + qty;
+ *          other statuses (Pending..., Rejected..., Cancelled) are copied without stock moves
+ *          (a Pending one can then be approved in the new system, which moves stock then).
+ *          A request whose product is missing or whose stock would go below 0 is skipped
+ *          and listed. --no-stock copies the requests without changing any stock.
+ *          Example (4 Dec 2026):
+ *            node scripts/import-stock.js <sa.json> --sheet <id|url> --since 2026-12-04 --dry-run
+ *
  * Get service account: Firebase Console -> Project Settings -> Service Accounts -> Generate new private key
  */
 
@@ -45,15 +59,29 @@ const admin = req('firebase-admin')
 const { getStorage, getDownloadURL } = req('firebase-admin/storage')
 
 const argv = process.argv.slice(2).map((a) => a.trim())
-const sheetIdx = argv.indexOf('--sheet')
-const SHEET = sheetIdx >= 0 ? (argv[sheetIdx + 1] ?? '').replace(/^.*\/spreadsheets\/d\/([^/?#]+).*$/, '$1') : ''
-const [saPath, jsonPath] = argv.filter((a, i) => !a.startsWith('--') && !(sheetIdx >= 0 && i === sheetIdx + 1))
+const VALUE_FLAGS = ['--sheet', '--since', '--until']
+const flagValue = (f) => (argv.indexOf(f) >= 0 ? argv[argv.indexOf(f) + 1] ?? '' : '')
+const SHEET = flagValue('--sheet').replace(/^.*\/spreadsheets\/d\/([^/?#]+).*$/, '$1')
+const SINCE = flagValue('--since')
+const UNTIL = flagValue('--until') || (SINCE ? '9999-12-31' : '')
+const NO_STOCK = argv.includes('--no-stock')
+const [saPath, jsonPath] = argv.filter((a, i) => !a.startsWith('--') && !VALUE_FLAGS.includes(argv[i - 1]))
 const DRY = argv.includes('--dry-run')
 const RESET = argv.includes('--reset')
 const COPY_IMAGES = argv.includes('--copy-images')
 const COLLECTIONS = ['stock_products', 'stock_requests', 'stock_logs', 'stock_feedback']
 if (!saPath || (!jsonPath && !SHEET)) {
   console.error('Usage: node scripts/import-stock.js <service-account.json> (--sheet <id|url> | <export.json>) [--dry-run] [--reset] [--copy-images]')
+  console.error('   or: node scripts/import-stock.js <service-account.json> (--sheet <id|url> | <export.json>) --since YYYY-MM-DD [--until YYYY-MM-DD] [--no-stock] [--dry-run]')
+  process.exit(1)
+}
+const DAY_RE = /^\d{4}-\d{2}-\d{2}$/
+if (SINCE && (!DAY_RE.test(SINCE) || !DAY_RE.test(UNTIL) || UNTIL < SINCE)) {
+  console.error('--since / --until must be dates like 2026-12-04 (until >= since).')
+  process.exit(1)
+}
+if (SINCE && (RESET || COPY_IMAGES)) {
+  console.error('--since cannot be combined with --reset or --copy-images.')
   process.exit(1)
 }
 
@@ -439,6 +467,69 @@ async function write(collection, rows) {
   console.log()
 }
 
+// ------------------------------------------------------------ catch-up (--since)
+
+/** Copies old-system requests dated SINCE..UNTIL that Firestore does not have yet, moving stock. */
+async function catchUp(data) {
+  const day = (ts) => sheetDate(ts).slice(0, 10)
+  const all = (data.requests ?? []).map(mapRequest).filter(Boolean)
+  const undated = all.filter((r) => !r.data.ts)
+  const picked = all.filter((r) => r.data.ts && day(r.data.ts) >= SINCE && day(r.data.ts) <= UNTIL)
+  console.log(`catch-up ${SINCE} .. ${UNTIL === '9999-12-31' ? 'now' : UNTIL}: ${picked.length} old request(s) in range${NO_STOCK ? ' (--no-stock: stock unchanged)' : ''}`)
+  if (undated.length) console.log(`  ! ${undated.length} request(s) without a readable date ignored: ${undated.slice(0, 10).map((r) => r.data.req_id).join(', ')}`)
+
+  const done = { imported: [], exists: [], failed: [] }
+  for (const r of picked) {
+    const d = r.data
+    const sign = NO_STOCK ? 0 : d.type === 'withdraw' && d.status === 'Completed' ? -1 : d.type === 'restock' && d.status === 'Restock' ? 1 : 0
+    const label = `${d.req_id} ${d.date} ${d.requester} / ${d.department} @ ${d.branch} [${d.status}]`
+    try {
+      const res = await db.runTransaction(async (tx) => {
+        const reqRef = db.collection('stock_requests').doc(r.docId)
+        const prodRefs = sign ? d.items.map((i) => db.collection('stock_products').doc(productDocId(d.branch, i.id))) : []
+        const [reqSnap, ...prodSnaps] = await tx.getAll(reqRef, ...prodRefs)
+        if (reqSnap.exists) return { exists: true }
+        const problems = []
+        prodSnaps.forEach((p, n) => {
+          const it = d.items[n]
+          if (!p.exists) problems.push(`${it.name || it.id}: product not found in ${d.branch}`)
+          else if (sign < 0 && Number(p.data().stock) < it.qty) problems.push(`${it.name}: stock ${p.data().stock} < ${it.qty}`)
+        })
+        if (problems.length) return { problems }
+        const moves = prodSnaps.map((p, n) => ({ ref: p.ref, before: Number(p.data().stock), after: Number(p.data().stock) + sign * d.items[n].qty, name: d.items[n].name }))
+        if (!DRY) {
+          moves.forEach((m) => tx.update(m.ref, { stock: m.after, updatedAt: admin.firestore.FieldValue.serverTimestamp() }))
+          tx.set(reqRef, { ...d, importedAt: admin.firestore.FieldValue.serverTimestamp() })
+          tx.set(db.collection('stock_logs').doc(), {
+            ts: Date.now(),
+            at: admin.firestore.FieldValue.serverTimestamp(),
+            user: 'System',
+            email: '',
+            role: '-',
+            department: d.department,
+            branch: d.branch,
+            action: 'Import Old Request',
+            details: `Copied from the old system (${d.status}, ${d.date})${moves.length ? ': ' + moves.map((m) => `${m.name} ${m.before}->${m.after}`).join(', ') : ''}`,
+            refId: d.req_id,
+            importedFrom: 'sheets',
+          })
+        }
+        return { moves }
+      })
+      if (res.exists) done.exists.push(label)
+      else if (res.problems) done.failed.push(`${label}\n      ${res.problems.join('\n      ')}`)
+      else done.imported.push(`${label}${res.moves.length ? '\n      ' + res.moves.map((m) => `${m.name}: ${m.before} -> ${m.after}`).join('\n      ') : ''}`)
+    } catch (e) {
+      done.failed.push(`${label}\n      ${e.message}`)
+    }
+  }
+  const show = (title, list) => list.length && console.log(`${title} (${list.length}):\n  ${list.join('\n  ')}`)
+  show(DRY ? 'WOULD IMPORT' : 'IMPORTED', done.imported)
+  show('already in the new system - skipped', done.exists)
+  show('NOT imported - fix and re-run', done.failed)
+  console.log(DRY ? 'Dry run finished - nothing written.' : 'Catch-up finished.')
+}
+
 async function run() {
   let data
   try {
@@ -457,6 +548,7 @@ async function run() {
     process.exit(1)
   }
   console.log(`Export from ${data.exportedAt ?? '?'} -> project ${admin.app().options.credential.projectId ?? ''}`)
+  if (SINCE) return catchUp(data)
   if (DRY) {
     // Values that must line up with HRM (workLocation.nameLo / department.department).
     const tally = (rows, key) => {

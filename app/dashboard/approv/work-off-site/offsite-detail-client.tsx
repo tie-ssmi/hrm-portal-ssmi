@@ -65,6 +65,8 @@ import type { OffsiteRequestDoc } from "@/types/workOutside";
 
 // ** services
 import { extractWorkLocationLog } from "@/services/audit-log";
+import { useSignatureGate } from "@/hooks/use-signature-gate";
+import { signatureStamp } from "@/services/signature";
 import {
   getOffsiteApprovalBlock,
   getOffsiteEditBlock,
@@ -144,6 +146,10 @@ function PageSkeleton() {
 export default function OffsiteDetailClient() {
   const router = useRouter();
   const { user } = useAuth();
+  const { ensureSignature, dialog: signatureGateDialog } = useSignatureGate(
+    user?.uid || user?.id || undefined,
+    "approve",
+  );
   const queryClient = useQueryClient();
   // Read the id from window.location after mount, not useSearchParams() — in
   // this static export useSearchParams() causes a hydration mismatch (see
@@ -236,6 +242,10 @@ export default function OffsiteDetailClient() {
         .join(" ") ||
       approver.uid;
 
+    // Approving signs the step; rejecting carries no signature.
+    const signature = action === "approve" ? await ensureSignature() : null;
+    if (action === "approve" && !signature) return;
+
     setIsProcessing(true);
     try {
       await updateOffsiteApproval({
@@ -243,6 +253,9 @@ export default function OffsiteDetailClient() {
         decision: action === "approve" ? "approved" : "rejected",
         approver,
         reviewedBy,
+        signature: signature
+          ? signatureStamp(signature, approver.uid, reviewedBy)
+          : undefined,
         rejectReason:
           action === "reject" ? rejectReason.trim() || undefined : undefined,
         actorRoleUuid: user?.rolesUid,
@@ -378,6 +391,14 @@ export default function OffsiteDetailClient() {
                 value={`${formatDateRange(record.startDate, record.endDate)} (${record.durationDays} ມື້)`}
                 icon={<CalendarRange className="h-3.5 w-3.5" />}
               />
+              {/* ບໍ່ລວມມື້ພັກທີ່ຕິດ "ບໍ່ໄລ່ອັດຕາກິນ" — ເບິ່ງ lib/offsite-work-days.ts */}
+              {record.workingDays != null && (
+                <InfoField
+                  label="ໄລ່ອັດຕາກິນ"
+                  value={`${record.workingDays} ມື້`}
+                  icon={<CalendarRange className="h-3.5 w-3.5" />}
+                />
+              )}
             </div>
 
             {record.objective && (
@@ -412,7 +433,14 @@ export default function OffsiteDetailClient() {
                 <div className="space-y-2">
                   {record.scheduleDetails.map((day, i) => (
                     <div key={i} className="rounded-lg border p-3">
-                      <p className="text-sm font-semibold">{day.date}</p>
+                      <p className="text-sm font-semibold">
+                        {day.date}
+                        {day.noMealAllowance && (
+                        <span className="bg-muted text-muted-foreground ml-2 rounded px-1.5 py-0.5 text-xs font-medium">
+                          ບໍ່ໄລ່ອັດຕາກິນ
+                        </span>
+                      )}
+                      </p>
                       <div className="mt-2 space-y-1.5">
                         {day.timeline.map((entry, j) => (
                           <div key={j} className="flex gap-3 text-sm">
@@ -712,6 +740,7 @@ export default function OffsiteDetailClient() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+      {signatureGateDialog}
     </>
   );
 }

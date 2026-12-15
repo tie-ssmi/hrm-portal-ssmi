@@ -879,13 +879,27 @@ export default function AttendancePage() {
     }, [location, getLocation, distanceToOffice, geoFenceStatus, playSound]);
 
   const isBlockedDay = useMemo(() => {
-    const day = isoDateToLocalDate(todayIso).getDay();
-    if (day === 0 || day === 6)
+    // ອອກວຽກນອກມື້ພັກ: ຄຳຂໍທີ່ອະນຸມັດມີມື້ນີ້ໃນ workDates (ບໍ່ຕິດ "ບໍ່ໄລ່ອັດຕາກິນ" — ເບິ່ງ
+    // lib/offsite-work-days.ts) → ວັນເສົາ-ທິດ/ວັນພັກ Check-In ໄດ້ ແຕ່ສະເພາະແບບອອກວຽກນອກ.
+    // doc ເກົ່າທີ່ບໍ່ມີ workDates ຍັງຖືກ block ຄືເກົ່າ
+    const offsiteWorksToday = !!todayOffsiteRequest?.workDates?.includes(todayIso);
+    const restDayBlock = (reason: string, title: string) => {
+      if (!offsiteWorksToday) return { blocked: true, reason, title };
+      if (isOffsite) return null;
       return {
         blocked: true,
-        reason: "ວັນນີ້ເປັນວັນພັກທ້າຍອາທິດ ບໍ່ສາມາດ Check-In ໄດ້",
-        title : "ວັນນີ້ເປັນວັນພັກທ້າຍອາທິດ",
+        reason: `${title} — ທ່ານມີອອກວຽກນອກມື້ນີ້ ກະລຸນາຕິດ "ອອກວຽກນອກ" ເພື່ອ Check-In`,
+        title: "ອອກວຽກນອກໃນມື້ພັກ",
       };
+    };
+    const day = isoDateToLocalDate(todayIso).getDay();
+    if (day === 0 || day === 6) {
+      const block = restDayBlock(
+        "ວັນນີ້ເປັນວັນພັກທ້າຍອາທິດ ບໍ່ສາມາດ Check-In ໄດ້",
+        "ວັນນີ້ເປັນວັນພັກທ້າຍອາທິດ",
+      );
+      if (block) return block;
+    }
     // Range + scope aware (not just h.date, the legacy single-day field) —
     // a multi-day holiday (e.g. a 3-day Pi Mai Lao entry) must block every
     // day in its range, not only its first day, and only for employees at
@@ -897,8 +911,10 @@ export default function AttendancePage() {
         todayIso <= h.endDate &&
         appliesToLocation(h.scope, workLocationUuid),
     );
-    if (holiday)
-      return { blocked: true, reason: `ວັນນີ້ເປັນວັນພັກ: ${holiday.name}`, title: `ວັນພັກ: ${holiday.name}` };
+    if (holiday) {
+      const block = restDayBlock(`ວັນນີ້ເປັນວັນພັກ: ${holiday.name}`, `ວັນພັກ: ${holiday.name}`);
+      if (block) return block;
+    }
     if (todayLeaveStatus === "blocked")
       return {
         blocked: true,
@@ -914,7 +930,15 @@ export default function AttendancePage() {
         title: "ທ່ານກຳລັງໄປທັດສະນະ",
       };
     return { blocked: false, reason: "", title: "" };
-  }, [holidays, todayIso, todayLeaveStatus, todayTrip, workLocationUuid]);
+  }, [
+    holidays,
+    todayIso,
+    todayLeaveStatus,
+    todayTrip,
+    workLocationUuid,
+    todayOffsiteRequest,
+    isOffsite,
+  ]);
 
   const handleAttendance = useCallback(
     async (

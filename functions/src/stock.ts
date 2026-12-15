@@ -38,7 +38,7 @@ const STOCK_CORS: Array<string | RegExp> = [
 const CALLABLE = { region: REGION, cors: STOCK_CORS, invoker: "public" as const };
 
 /** Where email links send people. Set STOCK_PORTAL_URL in functions/.env. */
-const stockPortalUrl = () => (process.env.STOCK_PORTAL_URL || "https://hrmapp.ssmilaos.com") + "/stock";
+const stockPortalUrl = () => (process.env.STOCK_PORTAL_URL || "https://service.ssmilaos.com") + "/stock";
 
 // ---- Stock permissions (multi-select flags in the HRM role form) ---------
 // Must match HRM-System-SSMI/frontend/src/types/role.ts (STOCK_PERM_OPTIONS,
@@ -190,6 +190,8 @@ export interface StockUser {
   role: string;
   perms: Record<StockPerm, boolean>;
   scope: StockScope;
+  /** HRM role.isIT, read from the role itself (not overridable). Only IT may cancel requests. */
+  isIT: boolean;
   department: string;
   branch: string;
 }
@@ -243,6 +245,7 @@ async function stockUserOf(req: CallableRequest): Promise<StockUser> {
     role: access.legacy ?? String(roleDoc.name ?? "-"),
     perms: access.perms,
     scope: access.scope,
+    isIT: (roleDoc.role as Record<string, unknown> | undefined)?.isIT === true,
     department,
     branch,
   };
@@ -441,17 +444,19 @@ export const stockCreateRequest = onCall(CALLABLE, async (req) => {
 
   const reqId = await newReqId("REQ");
   const t = vientiane();
+  // ແມ່ບ້ານ ສາຂາຫຼວງພະບາງ: ບໍ່ຕ້ອງລໍຫົວໜ້າ — ຂັ້ນຫົວໜ້າອະນຸມັດອັດຕະໂນມັດ, ໄປລໍສາງຈ່າຍເລີຍ
+  const autoHead = isLPB(branch) && u.department === CLEANING_DEPT;
   await requests().doc(reqId).set({
     req_id: reqId,
     type: "withdraw",
-    status: "Pending Head",
+    status: autoHead ? "Pending Warehouse" : "Pending Head",
     branch,
     department: u.department,
     requester: u.name,
     requesterUid: u.uid,
     requesterEmail: u.email,
     items,
-    head_comment: "",
+    head_comment: autoHead ? `[Auto] ${t.human} | ແມ່ບ້ານ ຫຼວງພະບາງ: ອະນຸມັດຂັ້ນຫົວໜ້າອັດຕະໂນມັດ` : "",
     wh_comment: "",
     proofUrls: [],
     date: t.sheet,
@@ -462,6 +467,11 @@ export const stockCreateRequest = onCall(CALLABLE, async (req) => {
   });
   await writeLog(u, "Create Request", `Requested: ${items.map((i) => `${i.name} (${i.qty})`).join(", ")}`, reqId);
 
+  if (autoHead) {
+    await writeLog(u, "Head Action", "Decision: Approve (Auto — ແມ່ບ້ານ ຫຼວງພະບາງ)", reqId);
+    await notify("warehouse", branch, null, "ຄຳຂໍເບີກໃໝ່ ລໍຖ້າສາງຈ່າຍ", `${u.name} (${u.department}) ຂໍເບີກສິນຄ້າ (ຂັ້ນຫົວໜ້າອະນຸມັດອັດຕະໂນມັດ)`, reqId, items, u.name);
+    return { success: true, reqId };
+  }
   const dept = isLPB(branch) ? (u.department === CLEANING_DEPT ? HR_DEPT : u.department) : null;
   await notify("head", branch, dept, "ຄຳຂໍເບີກໃໝ່", `${u.name} (${u.department}) ຂໍເບີກສິນຄ້າ ລໍຖ້າຫົວໜ້າອະນຸມັດ`, reqId, items, u.name);
   return { success: true, reqId };
@@ -610,13 +620,11 @@ export const stockDecide = onCall(CALLABLE, async (req) => {
 
 /**
  * Cancel a request (history page). Status becomes "Cancelled"; the old status is kept in
- * `cancelledFrom`. Who may cancel (same rules as cancelRight in ssmi-service permissions.ts):
- *  - still pending: the requester, a same-branch Head/Warehouse approver, or stockApproveAll.
- *    Nothing was moved yet, so stock is untouched.
- *  - "Completed" withdraw: same-branch stockApproveWarehouse (this month) or stockApproveAll.
- *    The items go back into stock (+qty).
- *  - "Restock" (approved): same-branch stockApproveHead (this month) or stockApproveAll.
- *    The added items are taken out again (-qty); refused if the stock is already lower.
+ * `cancelledFrom`. Only HRM role.isIT may cancel (any branch / month) — same rule as
+ * cancelRight in ssmi-service permissions.ts:
+ *  - still pending: nothing was moved yet, so stock is untouched.
+ *  - "Completed" withdraw: the items go back into stock (+qty).
+ *  - "Restock" (approved): the added items are taken out again (-qty); refused if the stock is already lower.
  */
 export const stockCancel = onCall(CALLABLE, async (req) => {
   const u = await stockUserOf(req);
@@ -633,25 +641,12 @@ export const stockCancel = onCall(CALLABLE, async (req) => {
     const r = snap.data()!;
     const status = String(r.status);
     const branch = String(r.branch);
-    const sameBranch = branch === u.branch;
-    const all = u.perms.stockApproveAll;
-    const thisMonth = Number(r.month) === t.month && Number(r.year) === t.year;
 
     let sign = 0; // stock change applied to each item
-    let allowed = false;
-    if (PENDING.includes(status)) {
-      const mine = r.requesterUid ? r.requesterUid === u.uid : String(r.requester ?? "") === u.name;
-      allowed = all || mine || (sameBranch && (u.perms.stockApproveHead || u.perms.stockApproveWarehouse));
-    } else if (status === "Completed") {
-      allowed = all || (sameBranch && u.perms.stockApproveWarehouse && thisMonth);
-      sign = 1;
-    } else if (status === "Restock") {
-      allowed = all || (sameBranch && u.perms.stockApproveHead && thisMonth);
-      sign = -1;
-    } else {
-      throw new HttpsError("failed-precondition", "ລາຍການນີ້ຍົກເລີກບໍ່ໄດ້");
-    }
-    if (!allowed) return { denied: true as const };
+    if (status === "Completed") sign = 1;
+    else if (status === "Restock") sign = -1;
+    else if (!PENDING.includes(status)) throw new HttpsError("failed-precondition", "ລາຍການນີ້ຍົກເລີກບໍ່ໄດ້");
+    if (!u.isIT) return { denied: true as const };
 
     const items = (r.items ?? []) as Item[];
     if (sign !== 0 && items.length) {

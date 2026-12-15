@@ -73,7 +73,7 @@ const STOCK_CORS = [
 ];
 const CALLABLE = { region: REGION, cors: STOCK_CORS, invoker: "public" };
 /** Where email links send people. Set STOCK_PORTAL_URL in functions/.env. */
-const stockPortalUrl = () => (process.env.STOCK_PORTAL_URL || "https://hrmapp.ssmilaos.com") + "/stock";
+const stockPortalUrl = () => (process.env.STOCK_PORTAL_URL || "https://service.ssmilaos.com") + "/stock";
 // ---- Stock permissions (multi-select flags in the HRM role form) ---------
 // Must match HRM-System-SSMI/frontend/src/types/role.ts (STOCK_PERM_OPTIONS,
 // STOCK_SCOPE_OPTIONS, LEGACY_STOCK_ROLES) and ssmi-service features/stock/hrm-user.ts.
@@ -220,7 +220,7 @@ const isLPB = (b) => b.trim().toUpperCase() === "LPB" || b.includes("ຫຼວ�
 exports.isLPB = isLPB;
 const fullName = (e) => [e.firstNameLo, e.lastNameLo].filter(Boolean).join(" ");
 async function stockUserOf(req) {
-    var _a, _b, _c, _d, _e, _f;
+    var _a, _b, _c, _d, _e, _f, _g;
     const uid = (_a = req.auth) === null || _a === void 0 ? void 0 : _a.uid;
     if (!uid)
         throw new https_1.HttpsError("unauthenticated", "ກະລຸນາເຂົ້າສູ່ລະບົບ");
@@ -246,6 +246,7 @@ async function stockUserOf(req) {
         role: (_e = access.legacy) !== null && _e !== void 0 ? _e : String((_f = roleDoc.name) !== null && _f !== void 0 ? _f : "-"),
         perms: access.perms,
         scope: access.scope,
+        isIT: ((_g = roleDoc.role) === null || _g === void 0 ? void 0 : _g.isIT) === true,
         department,
         branch,
     };
@@ -416,17 +417,19 @@ exports.stockCreateRequest = (0, https_1.onCall)(CALLABLE, async (req) => {
     const items = await itemsFromProducts(cleanItems((_b = req.data) === null || _b === void 0 ? void 0 : _b.items), branch);
     const reqId = await newReqId("REQ");
     const t = vientiane();
+    // ແມ່ບ້ານ ສາຂາຫຼວງພະບາງ: ບໍ່ຕ້ອງລໍຫົວໜ້າ — ຂັ້ນຫົວໜ້າອະນຸມັດອັດຕະໂນມັດ, ໄປລໍສາງຈ່າຍເລີຍ
+    const autoHead = (0, exports.isLPB)(branch) && u.department === CLEANING_DEPT;
     await requests().doc(reqId).set({
         req_id: reqId,
         type: "withdraw",
-        status: "Pending Head",
+        status: autoHead ? "Pending Warehouse" : "Pending Head",
         branch,
         department: u.department,
         requester: u.name,
         requesterUid: u.uid,
         requesterEmail: u.email,
         items,
-        head_comment: "",
+        head_comment: autoHead ? `[Auto] ${t.human} | ແມ່ບ້ານ ຫຼວງພະບາງ: ອະນຸມັດຂັ້ນຫົວໜ້າອັດຕະໂນມັດ` : "",
         wh_comment: "",
         proofUrls: [],
         date: t.sheet,
@@ -436,6 +439,11 @@ exports.stockCreateRequest = (0, https_1.onCall)(CALLABLE, async (req) => {
         createdAt: admin.firestore.FieldValue.serverTimestamp(),
     });
     await writeLog(u, "Create Request", `Requested: ${items.map((i) => `${i.name} (${i.qty})`).join(", ")}`, reqId);
+    if (autoHead) {
+        await writeLog(u, "Head Action", "Decision: Approve (Auto — ແມ່ບ້ານ ຫຼວງພະບາງ)", reqId);
+        await notify("warehouse", branch, null, "ຄຳຂໍເບີກໃໝ່ ລໍຖ້າສາງຈ່າຍ", `${u.name} (${u.department}) ຂໍເບີກສິນຄ້າ (ຂັ້ນຫົວໜ້າອະນຸມັດອັດຕະໂນມັດ)`, reqId, items, u.name);
+        return { success: true, reqId };
+    }
     const dept = (0, exports.isLPB)(branch) ? (u.department === CLEANING_DEPT ? HR_DEPT : u.department) : null;
     await notify("head", branch, dept, "ຄຳຂໍເບີກໃໝ່", `${u.name} (${u.department}) ຂໍເບີກສິນຄ້າ ລໍຖ້າຫົວໜ້າອະນຸມັດ`, reqId, items, u.name);
     return { success: true, reqId };
@@ -586,13 +594,11 @@ exports.stockDecide = (0, https_1.onCall)(CALLABLE, async (req) => {
 });
 /**
  * Cancel a request (history page). Status becomes "Cancelled"; the old status is kept in
- * `cancelledFrom`. Who may cancel (same rules as cancelRight in ssmi-service permissions.ts):
- *  - still pending: the requester, a same-branch Head/Warehouse approver, or stockApproveAll.
- *    Nothing was moved yet, so stock is untouched.
- *  - "Completed" withdraw: same-branch stockApproveWarehouse (this month) or stockApproveAll.
- *    The items go back into stock (+qty).
- *  - "Restock" (approved): same-branch stockApproveHead (this month) or stockApproveAll.
- *    The added items are taken out again (-qty); refused if the stock is already lower.
+ * `cancelledFrom`. Only HRM role.isIT may cancel (any branch / month) — same rule as
+ * cancelRight in ssmi-service permissions.ts:
+ *  - still pending: nothing was moved yet, so stock is untouched.
+ *  - "Completed" withdraw: the items go back into stock (+qty).
+ *  - "Restock" (approved): the added items are taken out again (-qty); refused if the stock is already lower.
  */
 exports.stockCancel = (0, https_1.onCall)(CALLABLE, async (req) => {
     var _a, _b;
@@ -604,7 +610,7 @@ exports.stockCancel = (0, https_1.onCall)(CALLABLE, async (req) => {
     const t = vientiane();
     const note = `[Cancelled by ${u.name}] ${t.human}${comment ? " | " + comment : ""}`;
     const result = await db().runTransaction(async (tx) => {
-        var _a, _b;
+        var _a;
         const ref = requests().doc(reqId);
         const snap = await tx.get(ref);
         if (!snap.exists)
@@ -612,29 +618,16 @@ exports.stockCancel = (0, https_1.onCall)(CALLABLE, async (req) => {
         const r = snap.data();
         const status = String(r.status);
         const branch = String(r.branch);
-        const sameBranch = branch === u.branch;
-        const all = u.perms.stockApproveAll;
-        const thisMonth = Number(r.month) === t.month && Number(r.year) === t.year;
         let sign = 0; // stock change applied to each item
-        let allowed = false;
-        if (PENDING.includes(status)) {
-            const mine = r.requesterUid ? r.requesterUid === u.uid : String((_a = r.requester) !== null && _a !== void 0 ? _a : "") === u.name;
-            allowed = all || mine || (sameBranch && (u.perms.stockApproveHead || u.perms.stockApproveWarehouse));
-        }
-        else if (status === "Completed") {
-            allowed = all || (sameBranch && u.perms.stockApproveWarehouse && thisMonth);
+        if (status === "Completed")
             sign = 1;
-        }
-        else if (status === "Restock") {
-            allowed = all || (sameBranch && u.perms.stockApproveHead && thisMonth);
+        else if (status === "Restock")
             sign = -1;
-        }
-        else {
+        else if (!PENDING.includes(status))
             throw new https_1.HttpsError("failed-precondition", "ລາຍການນີ້ຍົກເລີກບໍ່ໄດ້");
-        }
-        if (!allowed)
+        if (!u.isIT)
             return { denied: true };
-        const items = ((_b = r.items) !== null && _b !== void 0 ? _b : []);
+        const items = ((_a = r.items) !== null && _a !== void 0 ? _a : []);
         if (sign !== 0 && items.length) {
             // All reads before writes (Firestore transaction rule).
             const prodSnaps = await tx.getAll(...items.map((i) => products().doc((0, exports.productDocId)(branch, i.id))));

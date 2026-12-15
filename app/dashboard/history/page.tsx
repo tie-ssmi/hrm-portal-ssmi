@@ -65,6 +65,7 @@ import {
 } from "@/components/laoDate";
 import type { ActivityCode, OffsiteRequestDoc } from "@/types/workOutside";
 import { ACTIVITY_FILTER_CODES } from "@/lib/offsite-form-types";
+import { offsiteCountedDays } from "@/lib/offsite-work-days";
 import type { LeaveRequest } from "@/lib/types";
 
 // ** services
@@ -543,7 +544,8 @@ export default function HistoryPage() {
     return allAttendance.filter((r) => r.date.startsWith(selectedMonth));
   }, [allAttendance, selectedMonth]);
 
-  // All weekdays (Mon–Fri) in the selected month, merged with actual records
+  // All weekdays (Mon–Fri) in the selected month, plus weekend days that have a
+  // record (offsite on a rest day), merged with actual records
   const allWeekdays = useMemo(() => {
     const [y, m] = selectedMonth.split("-").map(Number);
     const now = new Date();
@@ -558,12 +560,11 @@ export default function HistoryPage() {
     }[] = [];
     for (let day = 1; day <= lastDay; day++) {
       const dow = new Date(y, m - 1, day).getDay();
-      if (dow === 0 || dow === 6) continue;
       const dateStr = `${y}-${m.toString().padStart(2, "0")}-${day.toString().padStart(2, "0")}`;
-      days.push({
-        date: dateStr,
-        record: filteredAttendance.find((r) => r.date === dateStr) ?? null,
-      });
+      const record = filteredAttendance.find((r) => r.date === dateStr) ?? null;
+      // ວັນເສົາ-ທິດ ສະແດງສະເພາະມື້ທີ່ມີ record (ອອກວຽກນອກມື້ພັກ ຕາມ workDates)
+      if ((dow === 0 || dow === 6) && !record) continue;
+      days.push({ date: dateStr, record });
     }
     return days.reverse();
   }, [selectedMonth, filteredAttendance]);
@@ -619,7 +620,7 @@ export default function HistoryPage() {
           (r) =>
             r.status === "approved" && r.startDate?.startsWith(CURRENT_YEAR),
         )
-        .reduce((sum, r) => sum + (r.durationDays ?? 0), 0),
+        .reduce((sum, r) => sum + offsiteCountedDays(r), 0),
     [myOffsiteRequests],
   );
 

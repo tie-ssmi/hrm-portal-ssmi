@@ -115,6 +115,8 @@ function toPolicyRecord(id: string, data: Record<string, unknown>): PolicyRecord
     active,
     rules,
     order: toOptionalNumber(data.order),
+    maritalStatus: typeof data.maritalStatus === 'string' ? data.maritalStatus : undefined,
+    minPermanentMonths: toOptionalNumber(data.minPermanentMonths),
   }
 }
 
@@ -151,23 +153,70 @@ export async function fetchPolicyByUuid(uuid: string): Promise<PolicyRecord | nu
   }
 }
 
-export async function fetchPoliciesForGender(gender?: string | null): Promise<PolicyRecord[]> {
-  try {
-    const policiesRef = collection(db, 'policies')
-    const snapshot = await getDocs(policiesRef)
-    const normalizedGender = normalizeValue(gender)
+// Mirror of the admin repo's functions/src/policy-audience.ts — keep the two in
+// step. Used only on the fallback path (no leaveBalance v2 doc yet); when a doc
+// exists the admin has already applied these checks.
+//   maritalStatus      "all"/absent = everyone, else exact match with employee.maritalStatus
+//   minPermanentMonths permanent for N calendar months (day ignored) since the
+//                      earliest "permanent" statusHistory entry; e.g. 12 and
+//                      permanent 2026-11-13 → eligible from 11/2027. No entry → not eligible.
+export type PolicyAudiencePerson = {
+  maritalStatus?: string | null
+  statusHistory?: Array<{ status?: string; from?: string }> | null
+}
 
+// "YYYY-MM-DD" or "DD/MM/YYYY" (or "DD-MM-YYYY") → year*12 + month index
+function monthIndexOf(value?: string): number | null {
+  const v = (value ?? '').trim()
+  let m = /^(\d{4})-(\d{1,2})/.exec(v)
+  if (m) return Number(m[1]) * 12 + Number(m[2]) - 1
+  m = /^\d{1,2}[/-](\d{1,2})[/-](\d{4})/.exec(v)
+  return m ? Number(m[2]) * 12 + Number(m[1]) - 1 : null
+}
+
+export function policyMatchesAudience(
+  policy: PolicyRecord,
+  person: PolicyAudiencePerson | null | undefined,
+  forDate: Date = new Date(),
+): boolean {
+  const marital = normalizeValue(policy.maritalStatus)
+  if (marital && marital !== 'all' && marital !== normalizeValue(person?.maritalStatus)) return false
+  const minMonths = policy.minPermanentMonths ?? 0
+  if (minMonths > 0) {
+    const starts = (person?.statusHistory ?? [])
+      .filter((e) => e?.status === 'permanent')
+      .map((e) => monthIndexOf(e.from))
+      .filter((n): n is number => n != null)
+    if (starts.length === 0) return false
+    const now = forDate.getFullYear() * 12 + forDate.getMonth()
+    if (now - Math.min(...starts) < minMonths) return false
+  }
+  return true
+}
+
+export function policyMatchesGender(policy: PolicyRecord, gender?: string | null): boolean {
+  const normalizedRole = normalizeValue(policy.role)
+  return normalizedRole === 'all' || normalizedRole === normalizeValue(gender)
+}
+
+// Every active policy, in admin display order, with no gender filter — for
+// callers that decide visibility themselves (e.g. the dashboard balance card,
+// which trusts the admin's leaveBalance v2 docs over the local gender check).
+export async function fetchActivePolicies(): Promise<PolicyRecord[]> {
+  try {
+    const snapshot = await getDocs(collection(db, 'policies'))
     return snapshot.docs
       .map((docSnapshot) => toPolicyRecord(docSnapshot.id, docSnapshot.data() as Record<string, unknown>))
       .filter((policy) => policy.active !== false)
-      .filter((policy) => {
-        const normalizedRole = normalizeValue(policy.role)
-        return normalizedRole === 'all' || normalizedRole === normalizedGender
-      })
       // Admin-set display order; policies without one go last.
       .sort((a, b) => (a.order ?? Infinity) - (b.order ?? Infinity))
   } catch (error) {
-    console.error('Error fetching policies for gender:', error)
+    console.error('Error fetching policies:', error)
     return []
   }
+}
+
+export async function fetchPoliciesForGender(gender?: string | null): Promise<PolicyRecord[]> {
+  const policies = await fetchActivePolicies()
+  return policies.filter((policy) => policyMatchesGender(policy, gender))
 }

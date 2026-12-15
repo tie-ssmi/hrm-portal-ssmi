@@ -43,13 +43,19 @@ import { fetchUserRoleId, fetchRoleByUid } from '@/lib/employees'
 import { getLeaveApproverRuleText, getLeaveRecipientText } from '@/services/leave-approval'
 import { fetchWorkLocationType } from '@/services/workLocations'
 import { fetchLeavesByUserUuidFromToday } from '@/services/leaves'
-import { fetchPoliciesForGender, resolveEmployeePolicyLimit } from '@/services/policies'
+import {
+  fetchActivePolicies,
+  policyMatchesAudience,
+  policyMatchesGender,
+  resolveEmployeePolicyLimit,
+} from '@/services/policies'
 import { fetchActiveLegalBasis } from '@/services/legalBasis'
 import { fetchCurrentLeaveBalancesV2 } from '@/services/leave-balances'
 import { resolveEmployeeEmploymentStatus } from '@/lib/employment-status'
 import { uploadAttachment, UploadTruncatedError, UPLOAD_TRUNCATED_MESSAGE } from '@/services/attachment-upload'
 import FileUpload from '@/components/fileUpload'
 import { getEmployees } from '@/services/employees'
+import { fetchMySignature, signatureStamp } from '@/services/signature'
 import { fetchOfficialHolidays, buildHolidayDateKeySet } from '@/services/officialHolidays'
 import { calcLeaveDuration } from '@/lib/leave-duration'
 type Period = 'morning' | 'afternoon'
@@ -239,8 +245,10 @@ export default function InsteadLeaveRequestForm() {
   )
 
   const { data: policyRecords = [] } = useQuery({
-    queryKey: ['policies', 'leave-types', selectedLeaveFor?.gender ?? null],
-    queryFn: () => fetchPoliciesForGender(selectedLeaveFor?.gender),
+    // Unfiltered — leaveTypeOptions applies the gender check itself, only for
+    // policies without an admin leaveBalance v2 doc.
+    queryKey: ['policies', 'active'],
+    queryFn: fetchActivePolicies,
     enabled: !!selectedLeaveForUid,
   })
 
@@ -297,16 +305,21 @@ export default function InsteadLeaveRequestForm() {
         if (seen.has(value)) return null
         seen.add(value)
 
-        // Employment-status-specific rule gates eligibility, same as the
-        // own-leave form — a probationary employee must not be offered a
-        // policy they cannot take.
-        const limit = resolveEmployeePolicyLimit(p, employmentStatus)
-        if (!limit.eligible) return null
-
+        // Same rule as the own-leave form: an admin leaveBalance v2 doc means
+        // the admin already judged this employee eligible (gender + employment
+        // status), so offer it; without one, gate on the local gender and
+        // employment-status checks — a probationary employee must not be
+        // offered a policy they cannot take.
         const balance =
           (p.uuid && leaveBalanceByPolicyUuid.get(p.uuid)) ||
           leaveBalanceByPolicyUuid.get(p.id) ||
           undefined
+        const limit = resolveEmployeePolicyLimit(p, employmentStatus)
+        if (!balance) {
+          if (!policyMatchesGender(p, selectedLeaveFor?.gender)) return null
+          if (!policyMatchesAudience(p, selectedLeaveFor)) return null
+          if (!limit.eligible) return null
+        }
         if (balance) {
           if (balance.remaining <= 0) return null
           return {
@@ -338,7 +351,7 @@ export default function InsteadLeaveRequestForm() {
       })
       .filter((o) => o !== null) as LeaveTypeOption[]
     return filtered.length > 0 ? filtered : fallback
-  }, [employmentStatus, leaveBalanceByPolicyUuid, policyRecords])
+  }, [employmentStatus, leaveBalanceByPolicyUuid, policyRecords, selectedLeaveFor?.gender])
 
   const selectedPolicy = useMemo(
     () => leaveTypeOptions.find((o) => o.value === selectedPolicyValue) ?? leaveTypeOptions[0],
@@ -450,7 +463,20 @@ export default function InsteadLeaveRequestForm() {
         docLink = await uploadAttachment(`leaves/${leaveUserUuid}/${Date.now()}.${ext}`, docFile)
       }
       const leaveForWorkLocationType = await fetchWorkLocationType(leaveForWorkLocationUuid)
+      // The "ຜູ້ສະເໜີ" slot carries the leave-taker's saved signature, not the
+      // filer's. Someone with no signature yet is filed unsigned — they are not
+      // here to draw one. firestore.rules leaveRequesterSignatureOk only accepts
+      // the leave-taker's current employees/{uid}.signature.
+      const leaveTakerSignature = leaveUserUuid
+        ? await fetchMySignature(leaveUserUuid).catch(() => null)
+        : null
+      if (!leaveTakerSignature) {
+        toast.warning('ຜູ້ລາຍັງບໍ່ມີລາຍເຊັນ — ໃບລາຈະບໍ່ມີລາຍເຊັນຜູ້ສະເໜີ')
+      }
       await submitLeaveRequest({
+        requesterSignature: leaveTakerSignature
+          ? signatureStamp(leaveTakerSignature, leaveUserUuid, leaveUserName ?? '')
+          : undefined,
         leaveUserUuid: selectedLeaveFor.uuid || selectedLeaveFor.uid || selectedLeaveFor.id || undefined,
         leaveUserName,
          leaveImage: selectedLeaveFor?.profileImage || selectedLeaveFor?.photo3x4Url || null,

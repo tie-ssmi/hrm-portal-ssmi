@@ -1,0 +1,169 @@
+// Turns a drawn or uploaded signature into the one stored format: a 3:1 PNG,
+// 600×200 px, transparent background, ink trimmed and centred without
+// stretching. The pixel helpers are pure (tested in signature-image.test.ts);
+// normalizeSignature needs a browser canvas.
+// Keep in step with the admin repo's src/utils/signatureImage.ts.
+
+export const SIGNATURE_WIDTH = 600
+export const SIGNATURE_HEIGHT = 200
+export const SIGNATURE_MAX_BYTES = 200 * 1024
+export const UPLOAD_MAX_BYTES = 5 * 1024 * 1024
+// An uploaded signature narrower than this prints blurry.
+export const UPLOAD_MIN_INK_WIDTH = 300
+export const DEFAULT_BG_THRESHOLD = 200
+const PADDING = 12
+
+export type SignatureImageError = 'empty' | 'too-small' | 'bad-type' | 'too-large' | 'unreadable'
+
+export class SignatureError extends Error {
+  code: SignatureImageError
+  constructor(code: SignatureImageError) {
+    super(`signature: ${code}`)
+    this.name = 'SignatureError'
+    this.code = code
+  }
+}
+
+export const SIGNATURE_ERROR_MESSAGE: Record<SignatureImageError, string> = {
+  empty: 'ບໍ່ພົບລາຍເຊັນ — ກະລຸນາເຊັນ ຫຼື ເລືອກຮູບອື່ນ',
+  'too-small': 'ລາຍເຊັນໃນຮູບນ້ອຍເກີນໄປ (ພິມອອກມາຈະມົວ) — ກະລຸນາຖ່າຍໃກ້ຂຶ້ນ',
+  'bad-type': 'ຮອງຮັບສະເພາະຮູບ PNG ຫຼື JPG',
+  'too-large': 'ຮູບໃຫຍ່ເກີນ 5 MB',
+  unreadable: 'ອ່ານຮູບບໍ່ໄດ້ — ກະລຸນາເລືອກຮູບອື່ນ',
+}
+
+// Light pixels become transparent; darker ones keep their colour, with alpha
+// scaled by darkness so anti-aliased edges stay smooth. Mutates `data` (RGBA).
+export function whiteToTransparent(data: Uint8ClampedArray, threshold: number): void {
+  for (let i = 0; i < data.length; i += 4) {
+    const lum = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]
+    if (lum >= threshold) {
+      data[i + 3] = 0
+    } else {
+      const darkness = (threshold - lum) / threshold // 0..1
+      data[i + 3] = Math.round(data[i + 3] * Math.min(1, darkness * 2))
+    }
+  }
+}
+
+export interface Rect {
+  x: number
+  y: number
+  w: number
+  h: number
+}
+
+// Smallest box holding every pixel with alpha above `minAlpha`, or null.
+export function findInkBounds(
+  data: Uint8ClampedArray,
+  width: number,
+  height: number,
+  minAlpha = 16,
+): Rect | null {
+  let minX = width
+  let minY = height
+  let maxX = -1
+  let maxY = -1
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      if (data[(y * width + x) * 4 + 3] > minAlpha) {
+        if (x < minX) minX = x
+        if (x > maxX) maxX = x
+        if (y < minY) minY = y
+        if (y > maxY) maxY = y
+      }
+    }
+  }
+  return maxX < 0 ? null : { x: minX, y: minY, w: maxX - minX + 1, h: maxY - minY + 1 }
+}
+
+// Where a srcW×srcH box goes inside dstW×dstH: scaled to fit within the
+// padding, aspect kept, centred. Small ink is scaled up too, so every
+// signature fills the slot alike.
+export function fitRect(
+  srcW: number,
+  srcH: number,
+  dstW = SIGNATURE_WIDTH,
+  dstH = SIGNATURE_HEIGHT,
+  padding = PADDING,
+): Rect {
+  const scale = Math.min((dstW - 2 * padding) / srcW, (dstH - 2 * padding) / srcH)
+  const w = Math.round(srcW * scale)
+  const h = Math.round(srcH * scale)
+  return { x: Math.round((dstW - w) / 2), y: Math.round((dstH - h) / 2), w, h }
+}
+
+export function checkUploadFile(file: { type: string; size: number }): void {
+  if (file.type !== 'image/png' && file.type !== 'image/jpeg') throw new SignatureError('bad-type')
+  if (file.size > UPLOAD_MAX_BYTES) throw new SignatureError('too-large')
+}
+
+export function loadImage(file: Blob): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file)
+    const img = new Image()
+    img.onload = () => {
+      URL.revokeObjectURL(url)
+      resolve(img)
+    }
+    img.onerror = () => {
+      URL.revokeObjectURL(url)
+      reject(new SignatureError('unreadable'))
+    }
+    img.src = url
+  })
+}
+
+function canvasToPng(canvas: HTMLCanvasElement): Promise<Blob> {
+  return new Promise((resolve, reject) =>
+    canvas.toBlob((b) => (b ? resolve(b) : reject(new SignatureError('unreadable'))), 'image/png'),
+  )
+}
+
+// Draws `source` (an uploaded image or the pad's canvas), optionally drops the
+// light background, trims to the ink and fits it into 600×200. Uploads must
+// have ink at least UPLOAD_MIN_INK_WIDTH wide (in source pixels).
+export async function normalizeSignature(
+  source: CanvasImageSource,
+  sourceWidth: number,
+  sourceHeight: number,
+  opts: { removeBackground: boolean; threshold?: number; minInkWidth?: number },
+): Promise<Blob> {
+  const work = document.createElement('canvas')
+  work.width = sourceWidth
+  work.height = sourceHeight
+  const ctx = work.getContext('2d', { willReadFrequently: true })
+  if (!ctx) throw new SignatureError('unreadable')
+  ctx.drawImage(source, 0, 0, sourceWidth, sourceHeight)
+  const image = ctx.getImageData(0, 0, sourceWidth, sourceHeight)
+  if (opts.removeBackground) {
+    whiteToTransparent(image.data, opts.threshold ?? DEFAULT_BG_THRESHOLD)
+    ctx.putImageData(image, 0, 0)
+  }
+  const ink = findInkBounds(image.data, sourceWidth, sourceHeight)
+  if (!ink) throw new SignatureError('empty')
+  if (opts.minInkWidth && ink.w < opts.minInkWidth) throw new SignatureError('too-small')
+
+  const out = document.createElement('canvas')
+  out.width = SIGNATURE_WIDTH
+  out.height = SIGNATURE_HEIGHT
+  const octx = out.getContext('2d')
+  if (!octx) throw new SignatureError('unreadable')
+  octx.imageSmoothingQuality = 'high'
+  const dst = fitRect(ink.w, ink.h)
+  octx.drawImage(work, ink.x, ink.y, ink.w, ink.h, dst.x, dst.y, dst.w, dst.h)
+  const blob = await canvasToPng(out)
+  if (blob.size > SIGNATURE_MAX_BYTES) throw new SignatureError('too-large')
+  return blob
+}
+
+// An uploaded file → stored PNG.
+export async function normalizeUploadedSignature(file: File, threshold: number): Promise<Blob> {
+  checkUploadFile(file)
+  const img = await loadImage(file)
+  return normalizeSignature(img, img.naturalWidth, img.naturalHeight, {
+    removeBackground: true,
+    threshold,
+    minInkWidth: UPLOAD_MIN_INK_WIDTH,
+  })
+}

@@ -2199,4 +2199,6 @@ async function submitDraftFor(formRef, uid) {
 }
 // SSMI Stock (portal) — see stock.ts
 __exportStar(require("./stock"), exports);
+// SSMI Service Timer sign-in bridge — see timer.ts
+__exportStar(require("./timer"), exports);
 //# sourceMappingURL=index.js.map

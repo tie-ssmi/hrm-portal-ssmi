@@ -1,6 +1,7 @@
 import { addDoc, collection, deleteField, doc, getDoc, getDocs, query, runTransaction, updateDoc, where, type QuerySnapshot, type DocumentData } from 'firebase/firestore'
 import { db } from '@/lib/firebase'
 import type { LeaveApprovalStep, LeaveRequest } from '@/lib/types'
+import type { SignatureStamp } from '@/types/signature'
 import { resolveLeaveRequestStatus } from '@/services/leave-approval'
 import { logAudit } from '@/services/audit-log'
 import { uploadAttachment } from '@/services/attachment-upload'
@@ -49,13 +50,15 @@ export async function updateLeaveApproval(params: {
   reviewedBy: string
   reviewedByUid: string
   rejectReason?: string
+  // The approver's signature — stamped on approve only, never on reject.
+  signature?: SignatureStamp
   actorRoleUuid?: string
   actorRoleName?: string
   workLocation?: { code?: string; nameLo?: string; uuid?: string }
 }): Promise<void> {
   const {
     leaveId, approvalIndex, decision, reviewedBy, reviewedByUid, rejectReason,
-    actorRoleUuid, actorRoleName, workLocation,
+    signature, actorRoleUuid, actorRoleName, workLocation,
   } = params
   const action = decision === 'approved' ? 'leave.request.approve' : 'leave.request.reject'
   const leaveRef = doc(db, 'leaves', leaveId)
@@ -89,7 +92,13 @@ export async function updateLeaveApproval(params: {
 
       const updatedApprovals = approvals.map((a, i) =>
         i === approvalIndex
-          ? { ...a, decision, reviewedBy, reviewedAt: new Date().toISOString() }
+          ? {
+              ...a,
+              decision,
+              reviewedBy,
+              reviewedAt: new Date().toISOString(),
+              ...(decision === 'approved' && signature ? { signature } : {}),
+            }
           : a
       )
 

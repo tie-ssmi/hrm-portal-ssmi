@@ -1,4 +1,5 @@
 import type { User as FirebaseUser } from "firebase/auth";
+import type { SignatureStamp } from "@/types/signature";
 
 export interface RolePermissions {
   AuditDashboard: boolean;
@@ -218,6 +219,8 @@ export interface LeaveApprovalStep {
   decision: "pending" | "approved" | "rejected";
   reviewedBy?: string;
   reviewedAt?: string;
+  // Approver's signature, stamped on approve (e-signatures).
+  signature?: SignatureStamp;
 }
 
 export interface TaskDelegation {
@@ -249,6 +252,8 @@ export interface LeaveRequest {
   policyName?: string;
   createdBy?: string;
   createdByUid?: string;
+  // Stamped when the employee submits their own request (e-signatures).
+  requesterSignature?: SignatureStamp;
   startDate: string;
   startPeriod?: "morning" | "afternoon";
   endDate: string;
@@ -359,6 +364,11 @@ export interface PolicyRecord {
   active?: boolean;
   rules?: PolicyRule[];
   order?: number;
+  // Extra eligibility set in the admin policy form (see policyMatchesAudience):
+  // "all" / absent = everyone; otherwise must equal employee.maritalStatus ("ໂສດ", ...)
+  maritalStatus?: string;
+  // Must have been permanent for N months, counted by calendar month (day ignored)
+  minPermanentMonths?: number;
 }
 
 // Authoritative per-employee, per-policy, per-period balance — written by the

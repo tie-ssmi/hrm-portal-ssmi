@@ -1,3 +1,4 @@
+import type { SignatureStamp } from '@/types/signature'
 // The 5 form types the portal offers. formType and activityType.code pair 1:1
 // (see ACTIVITY_TYPES in lib/offsite-form-types.ts). A doc with no formType is
 // a pre-4-type request — read it as 'workOutside'.
@@ -72,6 +73,9 @@ export interface ScheduleDay {
   date: string
   dateIso?: string
   timeline: ScheduleTimelineEntry[]
+  // Rest day (Sat/Sun/holiday) of a multi-day request not worked: no meal
+  // allowance, not counted, no check-in. See lib/offsite-work-days.ts.
+  noMealAllowance?: boolean
 }
 
 export type RequestStatus = 'pending' | 'approved' | 'rejected' | 'cancelled'
@@ -99,6 +103,11 @@ export interface WorkOutsideRecord {
   startDate: string
   endDate: string
   durationDays: number
+  // Days worked (check-in allowed, counted, meal allowance) and their count.
+  // Written for every type but overtime since 2026-12; older docs lack them
+  // and every day of startDate..endDate counts. See lib/offsite-work-days.ts.
+  workDates?: string[]
+  workingDays?: number
   monthKey: string
   teammateTitle: number
   teammate: TeammateEntry[]
@@ -115,11 +124,21 @@ export interface WorkOutsideRecord {
   requiredApprovers: string[]
   // reviewedByUid is written by the portal's departmentHead approval (since
   // 2026-11-26); older entries carry only the reviewer's name in reviewedBy.
-  approvals: { role: string; decision: string; reviewedAt?: string; reviewedBy?: string; reviewedByUid?: string }[]
+  approvals: {
+    role: string
+    decision: string
+    reviewedAt?: string
+    reviewedBy?: string
+    reviewedByUid?: string
+    // Approver's signature, stamped on approve (e-signatures).
+    signature?: SignatureStamp
+  }[]
   rejectReason: null | string
   createdAt: string
   createdBy: string
   createdByUid: string
+  // Stamped when the requester submits (e-signatures).
+  requesterSignature?: SignatureStamp
   updatedAt: string
   updatedBy: string
   docLink?: string | null

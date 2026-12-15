@@ -4,6 +4,7 @@ import { collection, deleteField, doc, getDocs, query, runTransaction, where, ty
 // ** config / utils / types / hooks
 import { db } from '@/lib/firebase'
 import { getVientianeIsoDate } from '@/lib/server-time'
+import type { SignatureStamp } from '@/types/signature'
 import type {
   OffsiteEditChange,
   OffsiteEditHistoryEntry,
@@ -106,13 +107,15 @@ export async function updateOffsiteApproval(params: {
   approver: OffsiteApprover
   reviewedBy: string
   rejectReason?: string
+  // The approver's signature — stamped on approve only, never on reject.
+  signature?: SignatureStamp
   actorRoleUuid?: string
   actorRoleName?: string
   workLocation?: { code?: string; nameLo?: string; uuid?: string }
 }): Promise<void> {
   const {
     requestId, decision, approver, reviewedBy, rejectReason,
-    actorRoleUuid, actorRoleName, workLocation,
+    signature, actorRoleUuid, actorRoleName, workLocation,
   } = params
   const action = decision === 'approved' ? 'offsite.request.approve' : 'offsite.request.reject'
   const ref = doc(db, 'workOutside', requestId)
@@ -140,7 +143,14 @@ export async function updateOffsiteApproval(params: {
       const now = new Date().toISOString()
       const updatedApprovals = approvals.map((a, i) =>
         a && i === index
-          ? { ...a, decision, reviewedBy, reviewedByUid: approver.uid, reviewedAt: now }
+          ? {
+              ...a,
+              decision,
+              reviewedBy,
+              reviewedByUid: approver.uid,
+              reviewedAt: now,
+              ...(decision === 'approved' && signature ? { signature } : {}),
+            }
           : a,
       )
       const status = resolveOffsiteStatus(updatedApprovals)

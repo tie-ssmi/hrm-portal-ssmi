@@ -58,6 +58,7 @@ import {
   CommandList,
 } from "@/components/ui/command";
 import { Separator } from "@/components/ui/separator";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Avatar, AvatarFallback, AvatarImage } from "../ui/avatar";
 import FileUpload from "@/components/fileUpload";
 
@@ -82,6 +83,8 @@ import { db } from "@/lib/firebase";
 import { cn } from "@/lib/utils";
 import { withLaoHonorific } from "@/lib/format";
 import { useEmployeeGenders } from "@/hooks/use-employee-genders";
+import { useSignatureGate } from "@/hooks/use-signature-gate";
+import { signatureStamp } from "@/services/signature";
 import {
   ACTIVITY_TYPES,
   FIELDS_BY_TYPE,
@@ -102,6 +105,17 @@ import {
   type FieldRule,
   type TypeFieldValues,
 } from "@/lib/offsite-form-types";
+import {
+  computeWorkDays,
+  dayPlanError,
+  formatScheduleDate,
+  isRestDay,
+  needsDayPlan,
+  scheduleForSave,
+  syncDayPlanRows,
+  usesWorkDays,
+} from "@/lib/offsite-work-days";
+import { useOfficialHolidays } from "@/lib/use-official-holidays-query";
 import type {
   ActivityCode,
   FormType,
@@ -130,6 +144,7 @@ import {
   type LegalBasisCategory,
 } from "@/services/legalBasis";
 import { logAudit, extractWorkLocationLog } from "@/services/audit-log";
+import { buildHolidayDateKeySet } from "@/services/officialHolidays";
 import {
   uploadAttachment,
   UploadTruncatedError,
@@ -188,20 +203,6 @@ const LEGAL_BASIS_CATEGORY: Record<FormType, LegalBasisCategory> = {
 
 function sameList(a: string[], b: string[]): boolean {
   return a.length === b.length && a.every((v, i) => v === b[i]);
-}
-
-const LAO_WEEKDAYS = [
-  "ວັນອາທິດ",
-  "ວັນຈັນ",
-  "ວັນອັງຄານ",
-  "ວັນພຸດ",
-  "ວັນພະຫັດ",
-  "ວັນສຸກ",
-  "ວັນເສົາ",
-];
-
-function formatScheduleDate(d: Date) {
-  return `${LAO_WEEKDAYS[d.getDay()]} ${format(d, "dd/MM/yyyy")}`;
 }
 
 // ─── Props ────────────────────────────────────────────────────────────────────
@@ -386,6 +387,9 @@ export default function OffsiteRequestForm({
   editAs = "owner",
 }: Props) {
   const { user } = useAuth();
+  const { ensureSignature, dialog: signatureGateDialog } = useSignatureGate(
+    user?.uid,
+  );
   const isEditMode = !!initialData;
   const isApproverEdit = isEditMode && editAs === "approver";
   // Same shape the detail page passes to getOffsiteEditBlock.
@@ -689,6 +693,39 @@ export default function OffsiteRequestForm({
     [typeValues],
   );
   const hasCostRows = trainingCost.costItems.length > 0;
+
+  // ── Day plan (see lib/offsite-work-days.ts) ──
+  // Rest days are the requester's: an approver's edit uses the doc's branch.
+  const { data: officialHolidays } = useOfficialHolidays();
+  const holidayLocationUuid =
+    isApproverEdit && initialData
+      ? initialData.requesterWorkLocationUid || undefined
+      : workLocationUuid;
+  const holidayDateKeys = useMemo(
+    () => buildHolidayDateKeySet(officialHolidays ?? [], holidayLocationUuid),
+    [officialHolidays, holidayLocationUuid],
+  );
+  const requestEndDate = dateMode === "single" ? startDate : endDate;
+  // Several days with a rest day in them: the schedule lists every day and
+  // rest days get the "ບໍ່ໄລ່ອັດຕາກິນ" checkbox.
+  const dayPlan = needsDayPlan(formType, startDate, requestEndDate, holidayDateKeys);
+  useEffect(() => {
+    if (!dayPlan) return;
+    setScheduleDetails((prev) =>
+      syncDayPlanRows(prev, startDate, requestEndDate, holidayDateKeys),
+    );
+  }, [dayPlan, startDate, requestEndDate, holidayDateKeys]);
+  const workDays = useMemo(
+    () =>
+      computeWorkDays({
+        startDate,
+        endDate: requestEndDate,
+        dayPlan,
+        scheduleDetails,
+        holidayDateKeys,
+      }),
+    [startDate, requestEndDate, dayPlan, scheduleDetails, holidayDateKeys],
+  );
   // Exactly what submit will write, so the review never shows a field the
   // chosen type drops.
   const contentFields = useMemo(
@@ -696,10 +733,10 @@ export default function OffsiteRequestForm({
       buildContentFields(rules, typeValues, {
         references,
         objective,
-        scheduleDetails,
+        scheduleDetails: scheduleForSave(scheduleDetails, dayPlan),
         equipmentUsed,
       }),
-    [rules, typeValues, references, objective, scheduleDetails, equipmentUsed],
+    [rules, typeValues, references, objective, scheduleDetails, dayPlan, equipmentUsed],
   );
 
   // ─── Validation ─────────────────────────────────────────────────────────────
@@ -744,7 +781,10 @@ export default function OffsiteRequestForm({
       const cost = isShown(rules.costItems) ? trainingCost.estimatedCost : Number(v.estimatedCost);
       if (!(cost != null && cost >= 0)) e.estimatedCost = "ກະລຸນາໃສ່ຄ່າໃຊ້ຈ່າຍລວມ";
     }
-    if (rules.schedule === "required" && scheduleDetails.length === 0)
+    if (dayPlan) {
+      const planError = dayPlanError(scheduleDetails, workDays);
+      if (planError) e.schedule = planError;
+    } else if (rules.schedule === "required" && scheduleDetails.length === 0)
       e.schedule = "ກະລຸນາເພີ່ມຕາຕະລາງກຳນົດການຢ່າງໜ້ອຍ 1 ມື້";
     setErrors(e);
     return Object.keys(e).length === 0;
@@ -829,6 +869,18 @@ export default function OffsiteRequestForm({
   ) {
     setScheduleDetails((prev) =>
       prev.map((d, i) => (i === dayIdx ? { ...d, date, dateIso } : d)),
+    );
+  }
+
+  function setNoMealAllowance(dayIdx: number, checked: boolean) {
+    markDirty();
+    setScheduleDetails((prev) =>
+      prev.map((d, i) => {
+        if (i !== dayIdx) return d;
+        if (checked) return { ...d, noMealAllowance: true };
+        const { noMealAllowance: _drop, ...rest } = d;
+        return rest;
+      }),
     );
   }
 
@@ -1006,6 +1058,9 @@ export default function OffsiteRequestForm({
       toast.error("ກະລຸນາໃສ່ເຫດຜົນການແກ້ໄຂ");
       return;
     }
+    // The requester signs a new request; an edit keeps the original stamp.
+    const signature = isEditMode ? null : await ensureSignature();
+    if (!isEditMode && !signature) return;
     setIsSubmitting(true);
     try {
       // Re-check the LIVE document, not the copy the list rendered: an approver
@@ -1033,7 +1088,6 @@ export default function OffsiteRequestForm({
 
       // Dates come from the date picker only; the schedule doesn't touch them.
       // validateStep2 has already made sure they're set and in order.
-      const requestEndDate = dateMode === "single" ? startDate : endDate;
       const durationDays = calcDurationDays(startDate, requestEndDate);
       const monthKey = format(parseISO(startDate), "MM-yyyy");
 
@@ -1107,6 +1161,9 @@ export default function OffsiteRequestForm({
         startDate,
         endDate: requestEndDate,
         durationDays,
+        // Not for overtime: on an edit that switches to it, contentKeysToDelete
+        // removes them.
+        ...(usesWorkDays(formType) ? workDays : {}),
         monthKey,
         teammateTitle: teammates.length,
         teammate: teammates,
@@ -1231,6 +1288,13 @@ export default function OffsiteRequestForm({
           createdAt: now,
           createdBy: fullNameEn,
           createdByUid: user.uid,
+          requesterSignature: signature
+            ? signatureStamp(
+                signature,
+                user.uid ?? "",
+                fullNameLo || fullNameEn,
+              )
+            : undefined,
         });
         const docRef = await addDoc(collection(db, "workOutside"), createPayload);
         await logAudit({
@@ -1672,12 +1736,46 @@ export default function OffsiteRequestForm({
             <Field>
               <FieldLabel>
                 ຕາຕະລາງກຳນົດການ{" "}
-                <RuleMark rule={rules.schedule} />
+                <RuleMark rule={dayPlan ? "required" : rules.schedule} />
               </FieldLabel>
+              {dayPlan && (
+                <p className="text-xs text-muted-foreground">
+                  ຊ່ວງວັນທີມີວັນເສົາ-ອາທິດ ຫຼື ວັນພັກ — ກະລຸນາລະບຸລາຍລະອຽດວຽກແຕ່ລະມື້.
+                  ມື້ພັກທີ່ບໍ່ໄດ້ເຮັດວຽກ ໃຫ້ຕິດ &quot;ບໍ່ໄລ່ອັດຕາກິນ&quot; (ບໍ່ນັບມື້ອອກວຽກນອກ ແລະ
+                  ບໍ່ຕ້ອງ check in/out). ໄລ່ອັດຕາກິນ {workDays.workingDays} ມື້.
+                </p>
+              )}
               {errors.schedule && <FieldError>{errors.schedule}</FieldError>}
               <div className="space-y-3">
                 {scheduleDetails.map((day, dayIdx) => (
-                  <div key={dayIdx} className="rounded-lg border p-3 space-y-3">
+                  <div
+                    key={dayPlan ? day.dateIso : dayIdx}
+                    className={cn(
+                      "rounded-lg border p-3 space-y-3",
+                      dayPlan && day.noMealAllowance && "bg-muted/50",
+                    )}
+                  >
+                    {dayPlan ? (
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-sm font-medium">
+                        {day.date}
+                        {day.dateIso && isRestDay(day.dateIso, holidayDateKeys) && (
+                          <span className="ml-2 text-xs text-muted-foreground">(ມື້ພັກ)</span>
+                        )}
+                      </span>
+                      {day.dateIso && isRestDay(day.dateIso, holidayDateKeys) && (
+                        <label className="flex items-center gap-2 text-sm cursor-pointer">
+                          <Checkbox
+                            checked={!!day.noMealAllowance}
+                            onCheckedChange={(v) =>
+                              setNoMealAllowance(dayIdx, v === true)
+                            }
+                          />
+                          ບໍ່ໄລ່ອັດຕາກິນ
+                        </label>
+                      )}
+                    </div>
+                    ) : (
                     <div className="flex items-center gap-2">
                       <ScheduleDatePickerButton
                         onSelect={(d) =>
@@ -1706,6 +1804,7 @@ export default function OffsiteRequestForm({
                         <X className="w-4 h-4" />
                       </Button>
                     </div>
+                    )}
 
                     <div className="space-y-2">
                       {day.timeline.map((entry, entryIdx) => (
@@ -1762,6 +1861,8 @@ export default function OffsiteRequestForm({
                     </div>
                   </div>
                 ))}
+                {/* In a day plan the rows follow the date range. */}
+                {!dayPlan && (
                 <Button
                   type="button"
                   variant="outline"
@@ -1771,6 +1872,7 @@ export default function OffsiteRequestForm({
                   <Plus className="w-4 h-4 mr-1" />
                   ເພີ່ມມື້
                 </Button>
+                )}
               </div>
             </Field>
             )}
@@ -2499,6 +2601,15 @@ export default function OffsiteRequestForm({
                     </>
                   )}
 
+                  {startDate && usesWorkDays(formType) && (
+                    <>
+                      <dt className="text-muted-foreground">ໄລ່ອັດຕາກິນ</dt>
+                      <dd className="font-medium tabular-nums">
+                        {workDays.workingDays} ມື້
+                      </dd>
+                    </>
+                  )}
+
                   {contentFields.objective && (
                     <>
                       <dt className="text-muted-foreground">{objectiveLabel}</dt>
@@ -2686,6 +2797,7 @@ export default function OffsiteRequestForm({
           </div>
         </div>
       )}
+      {signatureGateDialog}
     </div>
   );
 }
