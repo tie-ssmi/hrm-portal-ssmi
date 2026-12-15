@@ -203,7 +203,7 @@ export function SignatureDialog({
                   <img
                     src={uploadPreview}
                     alt="ຕົວຢ່າງລາຍເຊັນ"
-                    className="mx-auto aspect-[3/1] w-full object-contain"
+                    className="mx-auto aspect-[9/5] w-full object-contain"
                   />
                 </div>
               )}

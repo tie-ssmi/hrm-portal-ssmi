@@ -1,11 +1,11 @@
-// Turns a drawn or uploaded signature into the one stored format: a 3:1 PNG,
-// 600×200 px, transparent background, ink trimmed and centred without
+// Turns a drawn or uploaded signature into the one stored format: a 9:5 PNG,
+// 720×400 px (fills the 54×30 mm PDF signature box), transparent background, ink trimmed and centred without
 // stretching. The pixel helpers are pure (tested in signature-image.test.ts);
 // normalizeSignature needs a browser canvas.
 // Keep in step with the admin repo's src/utils/signatureImage.ts.
 
-export const SIGNATURE_WIDTH = 600
-export const SIGNATURE_HEIGHT = 200
+export const SIGNATURE_WIDTH = 720
+export const SIGNATURE_HEIGHT = 400
 export const SIGNATURE_MAX_BYTES = 200 * 1024
 export const UPLOAD_MAX_BYTES = 5 * 1024 * 1024
 // An uploaded signature narrower than this prints blurry.
@@ -121,7 +121,7 @@ function canvasToPng(canvas: HTMLCanvasElement): Promise<Blob> {
 }
 
 // Draws `source` (an uploaded image or the pad's canvas), optionally drops the
-// light background, trims to the ink and fits it into 600×200. Uploads must
+// light background, trims to the ink and fits it into 720×400. Uploads must
 // have ink at least UPLOAD_MIN_INK_WIDTH wide (in source pixels).
 export async function normalizeSignature(
   source: CanvasImageSource,

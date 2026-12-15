@@ -23,7 +23,7 @@ import {
 export interface SignaturePadHandle {
   clear: () => void;
   isEmpty: () => boolean;
-  // The drawing as the stored 600×200 PNG (trimmed, centred).
+  // The drawing as the stored 720×400 PNG (trimmed, centred).
   toPng: () => Promise<Blob>;
 }
 
@@ -32,7 +32,7 @@ interface Props {
   onChange?: (empty: boolean) => void;
 }
 
-// A 3:1 drawing area for finger, pen or mouse. touch-action: none keeps the
+// A 9:5 drawing area for finger, pen or mouse. touch-action: none keeps the
 // page from scrolling while signing on a phone. The canvas backing store is
 // scaled by devicePixelRatio so strokes stay sharp; a resize (e.g. rotating
 // the phone) redraws the strokes at the new size.

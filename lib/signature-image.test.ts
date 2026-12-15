@@ -50,14 +50,14 @@ describe('findInkBounds', () => {
 describe('fitRect', () => {
   test('wide ink is limited by width, centred vertically', () => {
     const r = fitRect(1000, 100)
-    expect(r.w).toBe(576)
+    expect(r.w).toBe(696)
     expect(r.x).toBe(12)
-    expect(Math.abs(r.y + r.h / 2 - 100)).toBeLessThanOrEqual(1)
+    expect(Math.abs(r.y + r.h / 2 - 200)).toBeLessThanOrEqual(1)
   })
   test('tall ink (photo 4:6) is limited by height, centred horizontally', () => {
     const r = fitRect(400, 600)
-    expect(r.h).toBe(176)
-    expect(Math.abs(r.x + r.w / 2 - 300)).toBeLessThanOrEqual(1)
+    expect(r.h).toBe(376)
+    expect(Math.abs(r.x + r.w / 2 - 360)).toBeLessThanOrEqual(1)
   })
 })
 

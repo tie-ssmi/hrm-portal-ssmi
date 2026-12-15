@@ -65,7 +65,7 @@ export function MySignatureCard({
       </CardHeader>
       <CardContent className="space-y-3">
         {isLoading ? (
-          <Skeleton className="aspect-[3/1] w-full max-w-sm" />
+          <Skeleton className="aspect-[9/5] w-full max-w-sm" />
         ) : signature ? (
           <div className="max-w-sm rounded-md border bg-white p-2">
             {imageUrl ? (
@@ -73,10 +73,10 @@ export function MySignatureCard({
               <img
                 src={imageUrl}
                 alt="ລາຍເຊັນຂອງທ່ານ"
-                className="aspect-[3/1] w-full object-contain"
+                className="aspect-[9/5] w-full object-contain"
               />
             ) : (
-              <Skeleton className="aspect-[3/1] w-full" />
+              <Skeleton className="aspect-[9/5] w-full" />
             )}
           </div>
         ) : (
