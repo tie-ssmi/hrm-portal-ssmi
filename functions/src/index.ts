@@ -4,7 +4,7 @@ import { onSchedule } from "firebase-functions/v2/scheduler";
 import { onDocumentCreated, onDocumentUpdated, onDocumentWritten } from "firebase-functions/v2/firestore";
 import webpush from "web-push";
 import { sendResendEmail } from "./email/resend";
-import { assertCallerOwnsAttendance } from "./attendance-auth";
+import { assertCallerOwnsAttendance, assertEmployeeCanAttend } from "./attendance-auth";
 import {
   NO_OFFSITE_REQUEST_CODE,
   NO_OFFSITE_REQUEST_MESSAGE,
@@ -38,9 +38,12 @@ import {
   drawSize,
   effectiveFormStatus,
   employeeAudienceKeys,
+  isFormInMonth,
+  selectableFormMonths,
   filterSections,
   gradeAnswers,
   isInAudience,
+  isMandatoryDueOn,
   salvageAnswers,
   shuffleSectionsFor,
   toDrawSettings,
@@ -1737,6 +1740,18 @@ async function assertHasTodayOffsiteRequest(uid: string, isoDate: string): Promi
   }
 }
 
+// ຄົນລາອອກແລ້ວ ຫ້າມບັນທຶກເວລາ — employees doc id = auth uid = userUuid (ເບິ່ງ attendance-auth.ts)
+// fallback query ດ້ວຍ field uuid (ຄືກັບ geofence) ສຳລັບ doc ເກົ່າທີ່ doc id ≠ uuid
+async function assertActiveForAttendance(userUuid: string): Promise<void> {
+  const employees = admin.firestore().collection("employees");
+  let data = (await employees.doc(userUuid).get()).data();
+  if (!data) {
+    const q = await employees.where("uuid", "==", userUuid).limit(1).get();
+    data = q.docs[0]?.data();
+  }
+  assertEmployeeCanAttend(data);
+}
+
 export const recordCheckIn = onCall(
   // NOT enforced yet — see logAppCheckShadow. Flip to `enforceAppCheck: true` once
   // Cloud Logging shows consistent coverage (client scaffold: lib/firebase.ts).
@@ -1752,6 +1767,7 @@ export const recordCheckIn = onCall(
     // ກັນ user ໜຶ່ງ check-in ແທນ user ອື່ນ ແລະ ບັນຊີ Auth ທີ່ uid ≠ doc id ພະນັກງານ —
     // userUuid ຕ້ອງ === auth uid (data.uid ບໍ່ໃຊ້ອີກ)
     assertCallerOwnsAttendance(request.auth.uid, data.userUuid, "check in");
+    await assertActiveForAttendance(data.userUuid);
 
     // ເວລາຈາກ server — client ບໍ່ສາມາດປ່ຽນເວລາ check-in ຫຼື status ໄດ້
     const { date, isoDate, checkTime } = getVientianeParts();
@@ -1995,9 +2011,13 @@ export const recordCheckOut = onCall(
 
     // ກັນ user ໜຶ່ງ check-out ແທນ user ອື່ນ ແລະ ບັນຊີ Auth ທີ່ uid ≠ doc id ພະນັກງານ
     assertCallerOwnsAttendance(request.auth.uid, data.userUuid, "check out");
+    await assertActiveForAttendance(data.userUuid);
 
     const { date, isoDate, checkTime } = getVientianeParts();
     const attendanceId = `${data.userUuid}_${date}`;
+
+    // ມື້ສຸດທ້າຍຂອງແບບສອບຖາມບັງຄັບຕອບ ທີ່ຍັງບໍ່ໄດ້ສົ່ງ → ຕ້ອງຕອບກ່ອນຈຶ່ງ Check-out ໄດ້
+    await assertNoPendingMandatoryForm(data.userUuid, isoDate);
 
     // ອອກກ່ອນ 17:00 ຕ້ອງມີເຫດຜົນ. ເວລາມາຈາກ server ບໍ່ແມ່ນໂມງໃນມືຖື.
     const [checkOutHour, checkOutMinute] = checkTime.split(":").map(Number);
@@ -2263,6 +2283,7 @@ export const recordOTCheckIn = onCall(
 
     const data = request.data as OTPunchPayload;
     assertCallerOwnsAttendance(request.auth.uid, data.userUuid, "check in");
+    await assertActiveForAttendance(data.userUuid);
     const location = requireOTEvidence(data);
 
     const { date, isoDate, checkTime } = getVientianeParts();
@@ -2370,6 +2391,7 @@ export const recordOTCheckOut = onCall(
 
     const data = request.data as OTPunchPayload;
     assertCallerOwnsAttendance(request.auth.uid, data.userUuid, "check out");
+    await assertActiveForAttendance(data.userUuid);
     const location = requireOTEvidence(data);
 
     const { date, isoDate, checkTime } = getVientianeParts();
@@ -2550,6 +2572,7 @@ type FormDoc = {
     shuffleOptions?: boolean;
     draw?: unknown;
     timeLimitMinutes?: number;
+    mandatory?: boolean;
   };
   schedule?: FormSchedule;
   createdAt?: string;
@@ -2590,6 +2613,47 @@ const formState = (form: FormDoc) => effectiveFormStatus(form.status, form.sched
 
 // ພະນັກງານເຫັນໃນລາຍການ: ລໍຖ້າເປີດ (ຕັ້ງເວລາ), ເປີດ, ປິດ — ສະບັບຮ່າງ/ລົບ ບໍ່ເຫັນ
 const isVisibleForm = (form: FormDoc) => formState(form) !== "draft";
+
+// details.code ຂອງ error — portal app/dashboard/attendance/page.tsx ໃຊ້ຄ່າດຽວກັນ
+const MANDATORY_FORM_REQUIRED_CODE = "mandatory-form-required";
+
+/**
+ * ມື້ສຸດທ້າຍຂອງຟອມບັງຄັບຕອບ (isMandatoryDueOn) ທີ່ພະນັກງານຢູ່ໃນກຸ່ມເປົ້າໝາຍ ແຕ່ຍັງບໍ່ສົ່ງ → ບໍ່ໃຫ້ Check-out.
+ * ໃຊ້ query ດຽວກັບ listMyForms (audienceKeys array-contains-any — ບໍ່ຕ້ອງມີ composite index).
+ */
+async function assertNoPendingMandatoryForm(uid: string, isoDate: string): Promise<void> {
+  const db = admin.firestore();
+  const empData = (await db.collection("employees").doc(uid).get()).data();
+  if (!empData) return;
+  const caller: AudienceEmployee = {
+    uid,
+    workLocationUuid: empData.workLocation?.uuid || undefined,
+    departmentUuid: empData.department?.uuid || undefined,
+    employmentStatus: empData.employmentStatus || undefined,
+  };
+  const now = new Date();
+  const snap = await db
+    .collection("forms")
+    .where("audienceKeys", "array-contains-any", employeeAudienceKeys(caller))
+    .get();
+  const due = snap.docs.filter((d) => {
+    const form = d.data() as FormDoc;
+    return (
+      isMandatoryDueOn(form, isoDate, now) &&
+      isInAudience(form.audienceKeys, caller, form.audienceExcludedUids)
+    );
+  });
+  if (due.length === 0) return;
+  const responses = await db.getAll(...due.map((d) => d.ref.collection("responses").doc(uid)));
+  const pending = due.find((_, i) => !responses[i].data()?.submittedAt);
+  if (!pending) return;
+  const title = (pending.data() as FormDoc).title || "ແບບສອບຖາມ";
+  throw new HttpsError(
+    "failed-precondition",
+    `ກະລຸນາຕອບແບບສອບຖາມ "${title}" ກ່ອນ Check-out (ມື້ນີ້ມື້ສຸດທ້າຍ)`,
+    { code: MANDATORY_FORM_REQUIRED_CODE, formId: pending.id },
+  );
+}
 
 const isQuizForm = (form: FormDoc) => form.settings?.isQuiz === true;
 
@@ -2741,6 +2805,13 @@ export const listMyForms = onCall(
     if (!request.auth) {
       throw new HttpsError("unauthenticated", "Must be signed in");
     }
+    // month "YYYY-MM" (ເດືອນປັດຈຸບັນ ຫຼື ຍ້ອນຫຼັງ 3 ເດືອນ) — ບໍ່ສົ່ງມາ = ທຸກເດືອນ (portal ລຸ້ນເກົ່າ)
+    const rawMonth = (request.data as { month?: unknown } | null)?.month;
+    const now = new Date();
+    if (rawMonth !== undefined && rawMonth !== null && !selectableFormMonths(now).includes(rawMonth as string)) {
+      throw new HttpsError("invalid-argument", "ເດືອນບໍ່ຖືກຕ້ອງ");
+    }
+    const month = typeof rawMonth === "string" ? rawMonth : null;
     const caller = await loadFormCaller(request.auth.uid);
     const db = admin.firestore();
 
@@ -2748,9 +2819,14 @@ export const listMyForms = onCall(
       .collection("forms")
       .where("audienceKeys", "array-contains-any", employeeAudienceKeys(caller))
       .get();
+    // ກັ່ນຕອງເດືອນກ່ອນອ່ານຄຳຕອບ — ບໍ່ຕ້ອງ getAll ຂອງຟອມນອກເດືອນ
     const published = snap.docs.filter((d) => {
       const form = d.data() as FormDoc;
-      return isVisibleForm(form) && isInAudience(form.audienceKeys, caller, form.audienceExcludedUids);
+      return (
+        isVisibleForm(form) &&
+        (!month || isFormInMonth(form, month, now)) &&
+        isInAudience(form.audienceKeys, caller, form.audienceExcludedUids)
+      );
     });
     const responses = published.length
       ? await db.getAll(...published.map((d) => d.ref.collection("responses").doc(caller.uid)))
@@ -2774,6 +2850,7 @@ export const listMyForms = onCall(
           allowEdit: canEditResponse(form),
           isQuiz: isQuizForm(form),
           timeLimitMinutes: formTimeLimit(form),
+          mandatory: form.settings?.mandatory === true,
           openedAt: form.openedAt ?? form.schedule?.openAt ?? form.createdAt ?? "",
           submittedAt: (response?.submittedAt as string | undefined) ?? null,
           score:

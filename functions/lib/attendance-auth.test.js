@@ -23,4 +23,22 @@ const isHttpsError = (code) => (error) => error instanceof https_1.HttpsError &&
         strict_1.default.throws(() => (0, attendance_auth_1.assertCallerOwnsAttendance)("I269", bad, "check in"), isHttpsError("invalid-argument"));
     }
 });
+(0, node_test_1.test)("assertEmployeeCanAttend: active/suspended → ຜ່ານ", () => {
+    strict_1.default.doesNotThrow(() => (0, attendance_auth_1.assertEmployeeCanAttend)({ status: "active" }));
+    strict_1.default.doesNotThrow(() => (0, attendance_auth_1.assertEmployeeCanAttend)({ status: "suspended" }));
+    strict_1.default.doesNotThrow(() => (0, attendance_auth_1.assertEmployeeCanAttend)({}));
+});
+(0, node_test_1.test)("assertEmployeeCanAttend: ລາອອກ/ພົ້ນສະພາບ/isActive=false/ບໍ່ມີ doc → permission-denied", () => {
+    for (const emp of [
+        { status: "resigned" },
+        { status: "Resigned" },
+        { status: "terminated" },
+        { status: "retired" },
+        { status: "delete" },
+        { status: "active", isActive: false },
+        undefined,
+    ]) {
+        strict_1.default.throws(() => (0, attendance_auth_1.assertEmployeeCanAttend)(emp), isHttpsError("permission-denied"));
+    }
+});
 //# sourceMappingURL=attendance-auth.test.js.map

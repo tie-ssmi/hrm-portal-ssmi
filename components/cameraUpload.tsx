@@ -16,6 +16,7 @@ import { toast } from 'sonner'
 import { cn } from '@/lib/utils'
 import { updateEmployeeProfileImage } from '@/lib/employees'
 import { checkFileIntegrity, FileTruncatedError } from '@/lib/file-integrity'
+import { compressImage } from '@/lib/compress-image'
 import type { Employee } from '@/lib/types'
 
 // ** services
@@ -108,8 +109,14 @@ export default function CameraUpload({ uid, folder, onUploaded, className, actor
     try {
       setUploading(true)
       setProgress(0)
+      // Check the original before shrinking it: a truncated JPEG can still
+      // decode (grey bottom half) and would then pass the check as a new file.
+      if ((await checkFileIntegrity(file)) === 'truncated') {
+        throw new FileTruncatedError()
+      }
+      const upload = await compressImage(file)
       const url = await uploadImageFile({
-        file,
+        file: upload,
         uid,
         folder,
         onProgress: setProgress,

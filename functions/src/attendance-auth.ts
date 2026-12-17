@@ -19,3 +19,30 @@ export function assertCallerOwnsAttendance(
   }
   return userUuid;
 }
+
+// ຄົນລາອອກ/ພົ້ນສະພາບ ຫ້າມ Check-In/Out — ກ່ອນໜ້ານີ້ບໍ່ກວດ ຈຶ່ງມີ attendance ຫຼັງວັນລາອອກ.
+// ຕ້ອງກົງກັບ isLoginBlockedEmployee ໃນ HRM functions/src/index.ts (ບໍ່ອີງ resignedAt ຢ່າງດຽວ
+// ເພາະ rehire ບໍ່ລ້າງ resignedAt). suspended ບໍ່ກັນ.
+const LEFT_STATUSES = new Set([
+  "resigned",
+  "terminated",
+  "retired",
+  "delete",
+  "deleted",
+  "inactive",
+]);
+
+export function assertEmployeeCanAttend(
+  employee: { status?: unknown; isActive?: unknown } | undefined,
+): void {
+  if (!employee) {
+    throw new HttpsError("permission-denied", "ບໍ່ພົບຂໍ້ມູນພະນັກງານ");
+  }
+  const status = String(employee.status ?? "").trim().toLowerCase();
+  if (employee.isActive === false || LEFT_STATUSES.has(status)) {
+    throw new HttpsError(
+      "permission-denied",
+      "ບັນຊີນີ້ຖືກປິດໃຊ້ງານແລ້ວ (ລາອອກ) ບໍ່ສາມາດບັນທຶກເວລາເຂົ້າ-ອອກວຽກໄດ້",
+    );
+  }
+}

@@ -5,6 +5,7 @@ import {
   checkUploadFile,
   findInkBounds,
   fitRect,
+  flattenInk,
   whiteToTransparent,
 } from './signature-image'
 
@@ -29,6 +30,27 @@ describe('whiteToTransparent', () => {
     whiteToTransparent(data, 200)
     expect(data[3]).toBeGreaterThan(0)
     expect(data[3]).toBeLessThan(255)
+  })
+  test('near-threshold paper noise is dropped, not kept faint', () => {
+    const data = rgba([[195, 195, 195, 255]])
+    whiteToTransparent(data, 200)
+    expect(data[3]).toBe(0)
+  })
+})
+
+describe('flattenInk', () => {
+  test('one ink colour, faint pixels cleared, alpha in 16 levels', () => {
+    const data = rgba([
+      [0, 0, 200, 255],
+      [20, 20, 180, 100],
+      [90, 90, 90, 10],
+    ])
+    flattenInk(data)
+    expect(data.slice(0, 3)).toEqual(data.slice(4, 7))
+    expect(data[2]).toBeGreaterThan(data[0])
+    expect(data[3]).toBe(255)
+    expect(data[7] % 17).toBe(0)
+    expect(Array.from(data.slice(8))).toEqual([0, 0, 0, 0])
   })
 })
 

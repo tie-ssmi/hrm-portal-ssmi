@@ -58,7 +58,7 @@ export function statusLabel(status: string): string {
 export function activityLabel(code: ActivityCode | string): string {
   switch (code) {
     case 'GENERAL': return 'ອອກວຽກນອກທົ່ວໄປ'
-    case 'OVERTIME': return 'ເຮັດວຽກວັນພັກ (OT)'
+    case 'OVERTIME': return 'ເຮັດວຽກນອກໂມງການ (OT)'
     case 'TRAINING': return 'ຝຶກອົບຮົມ / ທັດສະນະສຶກສາ'
     case 'AUDIT': return 'ລົງກວດກາ'
     case 'VISIT': return 'ຢ້ຽມຢາມ / ຕິດຕາມ'

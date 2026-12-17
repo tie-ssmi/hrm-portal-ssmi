@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { HttpsError } from "firebase-functions/v2/https";
-import { assertCallerOwnsAttendance } from "./attendance-auth";
+import { assertCallerOwnsAttendance, assertEmployeeCanAttend } from "./attendance-auth";
 
 const isHttpsError = (code: string) => (error: unknown) =>
   error instanceof HttpsError && error.code === code;
@@ -31,5 +31,25 @@ test("userUuid ຫວ່າງ ຫຼື ບໍ່ແມ່ນ string → invali
       () => assertCallerOwnsAttendance("I269", bad, "check in"),
       isHttpsError("invalid-argument"),
     );
+  }
+});
+
+test("assertEmployeeCanAttend: active/suspended → ຜ່ານ", () => {
+  assert.doesNotThrow(() => assertEmployeeCanAttend({ status: "active" }));
+  assert.doesNotThrow(() => assertEmployeeCanAttend({ status: "suspended" }));
+  assert.doesNotThrow(() => assertEmployeeCanAttend({}));
+});
+
+test("assertEmployeeCanAttend: ລາອອກ/ພົ້ນສະພາບ/isActive=false/ບໍ່ມີ doc → permission-denied", () => {
+  for (const emp of [
+    { status: "resigned" },
+    { status: "Resigned" },
+    { status: "terminated" },
+    { status: "retired" },
+    { status: "delete" },
+    { status: "active", isActive: false },
+    undefined,
+  ]) {
+    assert.throws(() => assertEmployeeCanAttend(emp), isHttpsError("permission-denied"));
   }
 });

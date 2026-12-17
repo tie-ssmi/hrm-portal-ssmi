@@ -122,6 +122,9 @@ export interface WorkOutsideRecord {
   participantCount: number
   status: RequestStatus
   requiredApprovers: string[]
+  // Requester had LPB when filing (since 2026-12). Read through
+  // isLpbRequestDoc: older docs don't carry it.
+  requesterLpb?: boolean
   // reviewedByUid is written by the portal's departmentHead approval (since
   // 2026-11-26); older entries carry only the reviewer's name in reviewedBy.
   approvals: {

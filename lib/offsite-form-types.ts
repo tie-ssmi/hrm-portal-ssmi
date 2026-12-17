@@ -16,7 +16,7 @@ import type {
 
 export const ACTIVITY_TYPES: Record<FormType, { code: CurrentActivityCode; name: string }> = {
   workOutside: { code: 'GENERAL', name: 'ອອກວຽກນອກທົ່ວໄປ' },
-  overtime: { code: 'OVERTIME', name: 'ເຮັດວຽກວັນພັກ (OT)' },
+  overtime: { code: 'OVERTIME', name: 'ເຮັດວຽກນອກໂມງການ' },
   training: { code: 'TRAINING', name: 'ຝຶກອົບຮົມ / ທັດສະນະສຶກສາ' },
   audit: { code: 'AUDIT', name: 'ລົງກວດກາ' },
   visit: { code: 'VISIT', name: 'ຢ້ຽມຢາມ / ຕິດຕາມ' },
@@ -202,14 +202,25 @@ export function getFieldRules(formType: FormType, legacy: boolean): FieldRules {
 export type OffsiteApproverRole = 'departmentHead' | 'hr' | 'manager'
 
 // LPB requesters normally go departmentHead → hr → manager; these types skip
-// hr. Non-LPB requesters are always departmentHead → hr.
+// hr. Non-LPB requesters go departmentHead → hr, except OVERTIME, which is
+// three steps for everyone (like leave of 3+ days): the branch HR, then the
+// central manager (HRM shows provincial OT at the manager step to every
+// highManageOffsite, whatever their branch).
 const LPB_APPROVERS_BY_TYPE: Partial<Record<ActivityCode, OffsiteApproverRole[]>> = {
   AUDIT: ['departmentHead', 'manager'],
 }
 
 export function getRequiredApprovers(code: ActivityCode, lpb: boolean): OffsiteApproverRole[] {
+  if (code === 'OVERTIME') return ['departmentHead', 'hr', 'manager']
   if (!lpb) return ['departmentHead', 'hr']
   return LPB_APPROVERS_BY_TYPE[code] ?? ['departmentHead', 'hr', 'manager']
+}
+
+// Whether the doc's requester was LPB when they filed it. Docs from before
+// requesterLpb was written: a manager step meant LPB, since only LPB chains had
+// one then.
+export function isLpbRequestDoc(doc: { requesterLpb?: boolean; requiredApprovers?: string[] }): boolean {
+  return doc.requesterLpb ?? (doc.requiredApprovers ?? []).includes('manager')
 }
 
 // ── Dates ────────────────────────────────────────────────────────────────────

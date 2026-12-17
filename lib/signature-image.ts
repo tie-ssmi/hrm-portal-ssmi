@@ -11,9 +11,18 @@ export const UPLOAD_MAX_BYTES = 5 * 1024 * 1024
 // An uploaded signature narrower than this prints blurry.
 export const UPLOAD_MIN_INK_WIDTH = 300
 export const DEFAULT_BG_THRESHOLD = 200
+// Pixels fainter than this are paper/JPEG noise, not ink: dropped.
+export const MIN_INK_ALPHA = 40
+const ALPHA_STEP = 17 // 16 alpha levels — keeps the PNG small
 const PADDING = 12
 
-export type SignatureImageError = 'empty' | 'too-small' | 'bad-type' | 'too-large' | 'unreadable'
+export type SignatureImageError =
+  | 'empty'
+  | 'too-small'
+  | 'bad-type'
+  | 'too-large'
+  | 'too-noisy'
+  | 'unreadable'
 
 export class SignatureError extends Error {
   code: SignatureImageError
@@ -29,6 +38,8 @@ export const SIGNATURE_ERROR_MESSAGE: Record<SignatureImageError, string> = {
   'too-small': 'ລາຍເຊັນໃນຮູບນ້ອຍເກີນໄປ (ພິມອອກມາຈະມົວ) — ກະລຸນາຖ່າຍໃກ້ຂຶ້ນ',
   'bad-type': 'ຮອງຮັບສະເພາະຮູບ PNG ຫຼື JPG',
   'too-large': 'ຮູບໃຫຍ່ເກີນ 5 MB',
+  'too-noisy':
+    'ພື້ນຫຼັງມີຈຸດລົບກວນຫຼາຍເກີນໄປ — ລອງເລື່ອນ "ລຶບພື້ນຫຼັງ" ໄປທາງຊ້າຍ ຫຼື ຖ່າຍໃໝ່ເທິງເຈ້ຍຂາວໃນບ່ອນແສງດີ',
   unreadable: 'ອ່ານຮູບບໍ່ໄດ້ — ກະລຸນາເລືອກຮູບອື່ນ',
 }
 
@@ -41,7 +52,38 @@ export function whiteToTransparent(data: Uint8ClampedArray, threshold: number): 
       data[i + 3] = 0
     } else {
       const darkness = (threshold - lum) / threshold // 0..1
-      data[i + 3] = Math.round(data[i + 3] * Math.min(1, darkness * 2))
+      const alpha = Math.round(data[i + 3] * Math.min(1, darkness * 2))
+      data[i + 3] = alpha < MIN_INK_ALPHA ? 0 : alpha
+    }
+  }
+}
+
+// Final clean-up of the 720×400 output so the PNG stays small: faint pixels
+// dropped, every ink pixel painted one colour (the alpha-weighted average ink
+// colour), alpha rounded to 16 levels. Mutates `data` (RGBA).
+export function flattenInk(data: Uint8ClampedArray): void {
+  let r = 0
+  let g = 0
+  let b = 0
+  let total = 0
+  for (let i = 0; i < data.length; i += 4) {
+    const a = data[i + 3]
+    if (a < MIN_INK_ALPHA) continue
+    r += data[i] * a
+    g += data[i + 1] * a
+    b += data[i + 2] * a
+    total += a
+  }
+  const ink = total ? [Math.round(r / total), Math.round(g / total), Math.round(b / total)] : [0, 0, 0]
+  for (let i = 0; i < data.length; i += 4) {
+    const a = data[i + 3]
+    if (a < MIN_INK_ALPHA) {
+      data[i] = data[i + 1] = data[i + 2] = data[i + 3] = 0
+    } else {
+      data[i] = ink[0]
+      data[i + 1] = ink[1]
+      data[i + 2] = ink[2]
+      data[i + 3] = Math.min(255, Math.round(a / ALPHA_STEP) * ALPHA_STEP)
     }
   }
 }
@@ -152,8 +194,12 @@ export async function normalizeSignature(
   octx.imageSmoothingQuality = 'high'
   const dst = fitRect(ink.w, ink.h)
   octx.drawImage(work, ink.x, ink.y, ink.w, ink.h, dst.x, dst.y, dst.w, dst.h)
+  const outImage = octx.getImageData(0, 0, SIGNATURE_WIDTH, SIGNATURE_HEIGHT)
+  flattenInk(outImage.data)
+  octx.putImageData(outImage, 0, 0)
   const blob = await canvasToPng(out)
-  if (blob.size > SIGNATURE_MAX_BYTES) throw new SignatureError('too-large')
+  // Only a very noisy photo gets here: the source-file limit is checked earlier.
+  if (blob.size > SIGNATURE_MAX_BYTES) throw new SignatureError('too-noisy')
   return blob
 }
 

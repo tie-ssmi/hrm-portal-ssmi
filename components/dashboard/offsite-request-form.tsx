@@ -89,6 +89,7 @@ import {
   ACTIVITY_TYPES,
   FIELDS_BY_TYPE,
   getRequiredApprovers,
+  isLpbRequestDoc,
   buildContentFields,
   calcDurationDays,
   calcTotalHours,
@@ -1182,10 +1183,13 @@ export default function OffsiteRequestForm({
         const docApprovers = initialData.requiredApprovers ?? [];
         const nextApprovers = getRequiredApprovers(
           activityCode!,
-          docApprovers.includes("manager"),
+          isLpbRequestDoc(initialData),
         );
+        // Rebuilt only on a type switch: a doc keeps the chain it was filed
+        // with (an OT filed before OT became 3 steps stays 2 steps).
         const chainChanged =
           docApprovers.length > 0 &&
+          activityCode !== initialData.activityType?.code &&
           nextApprovers.join() !== docApprovers.join();
         const basePayload = stripUndefined(payload);
         await saveOffsiteApproverEdit({
@@ -1205,14 +1209,15 @@ export default function OffsiteRequestForm({
       } else if (isEditMode && initialData) {
         // A type switch can change the approver chain (AUDIT skips hr for
         // LPB). Edits only run before any decision, so a rebuilt chain is all
-        // pending. LPB is read from the doc's chain, not the editor's role.
+        // pending. LPB is read from the doc, not the editor's role.
         const docApprovers = initialData.requiredApprovers ?? [];
         const nextApprovers = getRequiredApprovers(
           activityCode!,
-          docApprovers.includes("manager"),
+          isLpbRequestDoc(initialData),
         );
         const chainChanged =
           docApprovers.length > 0 &&
+          activityCode !== initialData.activityType?.code &&
           nextApprovers.join() !== docApprovers.join();
         const cleanPayload = stripUndefined({
           ...payload,
@@ -1270,9 +1275,10 @@ export default function OffsiteRequestForm({
         toast.success(`ແກ້ໄຂສຳເລັດ — ${initialData.requestNo}`);
       } else {
         const requestNo = generateRequestNo();
+        const requesterLpb = !!user.rolePermissions?.LPB;
         const requiredApprovers = getRequiredApprovers(
           activityCode!,
-          !!user.rolePermissions?.LPB,
+          requesterLpb,
         );
         const approvals = requiredApprovers.map((role) => ({
           role,
@@ -1283,6 +1289,7 @@ export default function OffsiteRequestForm({
           requestNo,
           status: "pending",
           requiredApprovers,
+          requesterLpb,
           approvals,
           rejectReason: null,
           createdAt: now,

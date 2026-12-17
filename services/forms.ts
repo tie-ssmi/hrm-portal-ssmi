@@ -93,6 +93,8 @@ export type MyFormSummary = {
   isQuiz: boolean
   // ຈັບເວລາຕອບ (ນາທີ), 0 = ບໍ່ຈັບ
   timeLimitMinutes: number
+  // ບັງຄັບຕອບ — ມື້ສຸດທ້າຍ (ວັນທີຂອງ closeAt) ຍັງບໍ່ສົ່ງ = Check-out ບໍ່ໄດ້ (server recordCheckOut ກວດ)
+  mandatory: boolean
   openedAt: string
   submittedAt: string | null
   score: QuizScore | null
@@ -213,9 +215,31 @@ export function missingRequired(sections: FormSection[], answers: FormAnswers): 
   })
 }
 
-export async function listMyForms(): Promise<MyFormSummary[]> {
-  const fn = httpsCallable<void, { forms: MyFormSummary[] }>(fns(), 'listMyForms')
-  return (await fn()).data.forms
+// month "YYYY-MM" → ສະເພາະຟອມທີ່ເປີດ/ປິດໃນເດືອນນັ້ນ (server isFormInMonth); ບໍ່ສົ່ງ = ທຸກເດືອນ
+export async function listMyForms(month?: string): Promise<MyFormSummary[]> {
+  const fn = httpsCallable<{ month?: string }, { forms: MyFormSummary[] }>(fns(), 'listMyForms')
+  return (await fn(month ? { month } : {})).data.forms
+}
+
+// ເດືອນທີ່ເລືອກໄດ້ — ສຳເນົາຂອງ selectableFormMonths (functions/src/forms.ts), ແກ້ໃຫ້ກົງກັນ
+export const FORM_MONTHS_BACK = 3
+const VIENTIANE_OFFSET_MS = 7 * 60 * 60 * 1000
+
+export function selectableFormMonths(now: Date = new Date()): string[] {
+  const [y, m] = new Date(now.getTime() + VIENTIANE_OFFSET_MS).toISOString().slice(0, 7).split('-').map(Number)
+  return Array.from({ length: FORM_MONTHS_BACK + 1 }, (_, i) =>
+    new Date(Date.UTC(y, m - 1 - i, 1)).toISOString().slice(0, 7),
+  )
+}
+
+const LAO_MONTHS = [
+  'ມັງກອນ', 'ກຸມພາ', 'ມີນາ', 'ເມສາ', 'ພຶດສະພາ', 'ມິຖຸນາ',
+  'ກໍລະກົດ', 'ສິງຫາ', 'ກັນຍາ', 'ຕຸລາ', 'ພະຈິກ', 'ທັນວາ',
+]
+
+export function formatFormMonth(month: string): string {
+  const [y, m] = month.split('-').map(Number)
+  return `${LAO_MONTHS[m - 1] ?? month} ${y}`
 }
 
 export async function getMyForm(formId: string): Promise<MyForm> {

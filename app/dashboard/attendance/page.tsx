@@ -2,6 +2,7 @@
 
 // ** core
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
 
 // ** assets / icons
 import {
@@ -67,6 +68,8 @@ import {
 import { useOfficialHolidays } from "@/lib/use-official-holidays-query";
 import { useAttendanceTimes } from "@/lib/use-admin-settings-query";
 import { useTodayOTRequest } from "@/lib/use-attendance-ot-queries";
+import { useMyForms } from "@/lib/use-form-queries";
+import type { MyFormSummary } from "@/services/forms";
 import { appliesToLocation } from "@/services/officialHolidays";
 import { getVientianeIsoDate, getVientianeHourMinute } from "@/lib/server-time";
 import {
@@ -541,6 +544,17 @@ const OffsiteDetailDialog = memo(function OffsiteDetailDialog({
   );
 });
 
+// details.code ຈາກ recordCheckOut ເມື່ອຍັງບໍ່ຕອບແບບສອບຖາມບັງຄັບຕອບ (functions/src/index.ts)
+const MANDATORY_FORM_REQUIRED_CODE = "mandatory-form-required";
+
+// ISO → "YYYY-MM-DD" ຕາມເວລາລາວ (UTC+7) — ວັນທີປິດຂອງຟອມ
+function vientianeDateOf(iso: string | null): string | null {
+  if (!iso) return null;
+  const t = new Date(iso).getTime();
+  if (Number.isNaN(t)) return null;
+  return new Date(t + 7 * 60 * 60 * 1000).toISOString().slice(0, 10);
+}
+
 // ເຫດຜົນຂອງການອອກກ່ອນເວລາ ຖືກບັງຄັບຢູ່ server (recordCheckOut) ນຳ —
 // ຢູ່ນີ້ພຽງກັນບໍ່ໃຫ້ຜູ້ໃຊ້ສົ່ງໄປແລ້ວຖືກປະຕິເສດເສຍໆ.
 const EARLY_CHECKOUT_REASON_MIN_CHARS = 30;
@@ -693,7 +707,8 @@ function describePolicy(policy: ResolvedPolicy): string {
 // --- Main page ---
 
 export default function AttendancePage() {
-  const { user } = useAuth();
+  const { user, firebaseUser } = useAuth();
+  const router = useRouter();
   const { distanceToOffice, geoFenceStatus } = useHRM();
 
   // Recomputed each render to detect midnight boundary (intentional — cheap string).
@@ -722,6 +737,35 @@ export default function AttendancePage() {
   const checkOutMutation = useCheckOut();
   // Approved OT request covering today that lists this user as a teammate
   const { data: otRequest = null } = useTodayOTRequest(user?.uuid, todayIso);
+  // ແບບສອບຖາມບັງຄັບຕອບ: ມື້ສຸດທ້າຍ ຍັງບໍ່ສົ່ງ → Check-out ບໍ່ໄດ້ (server recordCheckOut ກວດຄືກັນ)
+  const { data: myForms = [], refetch: refetchMyForms } = useMyForms(firebaseUser?.uid);
+  const findDueMandatoryForm = useCallback(
+    (forms: MyFormSummary[]) =>
+      forms.find(
+        (f) =>
+          f.mandatory &&
+          f.status === "open" &&
+          !f.submittedAt &&
+          vientianeDateOf(f.closeAt) === todayIso,
+      ) ?? null,
+    [todayIso],
+  );
+  const showMandatoryFormToast = useCallback(
+    (message: string, formId?: string) => {
+      toast.error(message, {
+        duration: 8000,
+        ...(formId
+          ? {
+              action: {
+                label: "ຕອບດຽວນີ້",
+                onClick: () => router.push(`/dashboard/forms/fill?id=${formId}`),
+              },
+            }
+          : {}),
+      });
+    },
+    [router],
+  );
 
   const [location, setLocation] = useState<LocationState | null>(null);
   const [isLoadingLocation, setIsLoadingLocation] = useState(false);
@@ -951,6 +995,18 @@ export default function AttendancePage() {
         toast.error("ບໍ່ເຫັນຂໍ້ມູນຜູ້ໃຊ້. ກະລຸນາເຂົ້າລະບົບອີກຄັ້ງ.");
         return;
       }
+      // cache ບອກວ່າຍັງບໍ່ຕອບ → ໂຫຼດໃໝ່ກ່ອນ (ອາດຕອບຈາກເຄື່ອງອື່ນແລ້ວ) ຈຶ່ງບລັອກ
+      if (type === "checkOut" && findDueMandatoryForm(myForms)) {
+        const fresh = (await refetchMyForms()).data ?? myForms;
+        const due = findDueMandatoryForm(fresh);
+        if (due) {
+          showMandatoryFormToast(
+            `ກະລຸນາຕອບແບບສອບຖາມ "${due.title}" ກ່ອນ Check-out (ມື້ນີ້ມື້ສຸດທ້າຍ)`,
+            due.id,
+          );
+          return;
+        }
+      }
       if (
         type === "checkIn" &&
         (isLoadingLeaveStatus ||
@@ -1032,6 +1088,15 @@ export default function AttendancePage() {
         const code = (error as { code?: string }).code ?? "";
         const detailsCode = (error as { details?: { code?: string } }).details
           ?.code;
+        if (detailsCode === MANDATORY_FORM_REQUIRED_CODE) {
+          const formId = (error as { details?: { formId?: string } }).details?.formId;
+          showMandatoryFormToast(
+            error instanceof Error ? error.message : "ກະລຸນາຕອບແບບສອບຖາມກ່ອນ Check-out",
+            formId,
+          );
+          void refetchMyForms();
+          return;
+        }
         let msg: string;
         if (
           type === "checkIn" &&
@@ -1093,6 +1158,10 @@ export default function AttendancePage() {
       getLocation,
       getValidatedLocation,
       captureImage,
+      myForms,
+      refetchMyForms,
+      findDueMandatoryForm,
+      showMandatoryFormToast,
     ],
   );
 
@@ -1149,6 +1218,11 @@ export default function AttendancePage() {
   );
 
   const handleCheckOutClick = useCallback(() => {
+    // ຍັງບໍ່ຕອບແບບສອບຖາມບັງຄັບຕອບ → ໃຫ້ handleAttendance ກວດ/ແຈ້ງເຕືອນກ່ອນ ບໍ່ຕ້ອງໃຫ້ປ້ອນເຫດຜົນອອກກ່ອນເວລາ
+    if (findDueMandatoryForm(myForms)) {
+      handleAttendance("checkOut");
+      return;
+    }
     const { hour, minute } = getVientianeHourMinute();
     if (
       checkOutCutoffMinutes != null &&
@@ -1158,7 +1232,7 @@ export default function AttendancePage() {
       return;
     }
     handleAttendance("checkOut");
-  }, [handleAttendance, checkOutCutoffMinutes]);
+  }, [handleAttendance, checkOutCutoffMinutes, findDueMandatoryForm, myForms]);
 
   const handleConfirmEarlyCheckOut = useCallback(
     (reason: string) => {

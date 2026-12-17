@@ -16,10 +16,12 @@ export const formKeys = {
 }
 
 // uid ຢູ່ໃນ key ເພື່ອບໍ່ໃຫ້ cache ຂອງບັນຊີກ່ອນຄ້າງເມື່ອປ່ຽນຜູ້ໃຊ້ໃນເຄື່ອງດຽວກັນ
-export function useMyForms(uid: string | undefined) {
+// month "YYYY-MM" → ສະເພາະເດືອນນັ້ນ (ໜ້າ forms); ບໍ່ສົ່ງ = ທຸກເດືອນ (badge / attendance ນັບຟອມຄ້າງຕອບ).
+// key ຢູ່ໃຕ້ formKeys.mine(uid) — invalidate mine(uid) ກໍ refresh ທຸກເດືອນ
+export function useMyForms(uid: string | undefined, month?: string) {
   return useQuery({
-    queryKey: formKeys.mine(uid ?? ''),
-    queryFn: listMyForms,
+    queryKey: month ? [...formKeys.mine(uid ?? ''), month] : formKeys.mine(uid ?? ''),
+    queryFn: () => listMyForms(month),
     enabled: !!uid,
   })
 }

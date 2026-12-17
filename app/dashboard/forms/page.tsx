@@ -1,6 +1,7 @@
 "use client";
 
 // ** core
+import { useState } from "react";
 import { useRouter } from "next/navigation";
 
 // ** assets / icons
@@ -8,13 +9,20 @@ import { CalendarClock, CheckCircle2, ChevronRight, ClipboardList, Clock, Lock }
 
 // ** shared components
 import { Card, CardContent } from "@/components/ui/card";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 
 // ** config / utils / types / hooks
 import { useAuth } from "@/lib/auth-context";
 import { useMyForms } from "@/lib/use-form-queries";
 import { cn } from "@/lib/utils";
-import { closesSoon, formatFormDateTime, type MyFormSummary } from "@/services/forms";
+import {
+  closesSoon,
+  formatFormDateTime,
+  formatFormMonth,
+  selectableFormMonths,
+  type MyFormSummary,
+} from "@/services/forms";
 
 function formatDate(iso: string | null): string {
   if (!iso) return "";
@@ -66,17 +74,35 @@ function actionLabel(form: MyFormSummary): string {
 export default function FormsPage() {
   const router = useRouter();
   const { firebaseUser } = useAuth();
-  const { data: forms = [], isLoading, error } = useMyForms(firebaseUser?.uid);
+  // ເດືອນປັດຈຸບັນ + ຍ້ອນຫຼັງ 3 ເດືອນ — ໂຫຼດສະເພາະຟອມທີ່ເປີດ/ປິດໃນເດືອນທີ່ເລືອກ
+  const [months] = useState(() => selectableFormMonths());
+  const [month, setMonth] = useState(months[0]);
+  const { data: forms = [], isLoading, error } = useMyForms(firebaseUser?.uid, month);
 
   const pendingCount = forms.filter((f) => f.status === "open" && !f.submittedAt).length;
 
   return (
     <div className="space-y-6 pb-8">
-      <div>
-        <h1 className="text-foreground text-2xl font-bold">ແບບສອບຖາມ</h1>
-        <p className="text-muted-foreground">
-          {pendingCount > 0 ? `ມີ ${pendingCount} ແບບຟອມທີ່ລໍຖ້າທ່ານຕອບ` : "ແບບຟອມ ແລະ ແບບສອບຖາມຈາກ HR"}
-        </p>
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h1 className="text-foreground text-2xl font-bold">ແບບສອບຖາມ</h1>
+          <p className="text-muted-foreground">
+            {pendingCount > 0 ? `ມີ ${pendingCount} ແບບຟອມທີ່ລໍຖ້າທ່ານຕອບ` : "ແບບຟອມ ແລະ ແບບສອບຖາມຈາກ HR"}
+          </p>
+        </div>
+        <Select value={month} onValueChange={setMonth}>
+          <SelectTrigger className="h-9 w-44">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {months.map((m, i) => (
+              <SelectItem key={m} value={m}>
+                {formatFormMonth(m)}
+                {i === 0 && " (ເດືອນນີ້)"}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
       </div>
 
       {isLoading ? (
@@ -92,7 +118,7 @@ export default function FormsPage() {
       ) : forms.length === 0 ? (
         <div className="text-muted-foreground flex flex-col items-center gap-3 py-16 text-center">
           <ClipboardList className="h-10 w-10 opacity-40" />
-          <p className="text-sm">ຍັງບໍ່ມີແບບຟອມສຳລັບທ່ານ</p>
+          <p className="text-sm">ບໍ່ມີແບບຟອມໃນເດືອນ{formatFormMonth(month)}</p>
         </div>
       ) : (
         <div className="space-y-3">
@@ -115,6 +141,11 @@ export default function FormsPage() {
                   <div className="min-w-0 flex-1 space-y-1.5">
                     <div className="flex flex-wrap items-center gap-2">
                       <p className="text-foreground font-semibold">{form.title}</p>
+                      {form.mandatory && (
+                        <span className="rounded-full bg-red-100 px-2 py-0.5 text-xs font-medium text-red-700 dark:bg-red-900/40 dark:text-red-300">
+                          ບັງຄັບຕອບ
+                        </span>
+                      )}
                       {form.isQuiz && (
                         <span className="rounded-full bg-blue-100 px-2 py-0.5 text-xs font-medium text-blue-700 dark:bg-blue-900/40 dark:text-blue-300">
                           ແບບທົດສອບ

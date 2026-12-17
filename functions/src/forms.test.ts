@@ -11,6 +11,10 @@ import {
   toDrawSettings,
   gradeAnswers,
   isInAudience,
+  isFormInMonth,
+  selectableFormMonths,
+  vientianeMonthRange,
+  isMandatoryDueOn,
   nextSectionIndex,
   SUBMIT_TARGET,
   visitedSections,
@@ -20,6 +24,7 @@ import {
   toShowResult,
   toTimeLimitMinutes,
   validateAnswers,
+  vientianeDateOf,
   type FormSection,
 } from "./forms";
 
@@ -429,4 +434,76 @@ test("salvageAnswers employeeVote: ຕັດການໂຫວດຕົນເອ
   assert.deepEqual(salvageAnswers(voteSections, { best: { uid: "u2", reason: "" } }, "u1"), {
     best: { uid: "u2", reason: "" },
   });
+});
+
+test("vientianeDateOf: ວັນທີຕາມເວລາລາວ (UTC+7)", () => {
+  // 23:50 ເວລາລາວ = 16:50 UTC ມື້ດຽວກັນ
+  assert.equal(vientianeDateOf("2026-12-20T16:50:00.000Z"), "2026-12-20");
+  // 18:00 UTC = 01:00 ມື້ຖັດໄປ ເວລາລາວ
+  assert.equal(vientianeDateOf("2026-12-20T18:00:00.000Z"), "2026-12-21");
+  assert.equal(vientianeDateOf(null), null);
+  assert.equal(vientianeDateOf("bad"), null);
+});
+
+test("isMandatoryDueOn: ບັງຄັບຕອບ + ເປີດຢູ່ + ມື້ນີ້ຄືວັນທີປິດ", () => {
+  const closeAt = "2026-12-20T16:50:00.000Z"; // 20/12 23:50 ເວລາລາວ
+  const form = { status: "open", schedule: { closeAt }, settings: { mandatory: true } };
+  const lastDay = new Date("2026-12-20T03:00:00.000Z"); // 20/12 10:00
+  assert.equal(isMandatoryDueOn(form, "2026-12-20", lastDay), true);
+  // ກ່ອນມື້ສຸດທ້າຍ → ບໍ່ບັງຄັບ
+  assert.equal(isMandatoryDueOn(form, "2026-12-19", new Date("2026-12-19T03:00:00.000Z")), false);
+  // ບໍ່ໄດ້ຕິດບັງຄັບຕອບ
+  assert.equal(isMandatoryDueOn({ ...form, settings: {} }, "2026-12-20", lastDay), false);
+  // admin ປິດຮັບຄຳຕອບເອງແລ້ວ
+  assert.equal(isMandatoryDueOn({ ...form, status: "closed" }, "2026-12-20", lastDay), false);
+  // ເລີຍເວລາປິດແລ້ວ
+  assert.equal(isMandatoryDueOn(form, "2026-12-20", new Date("2026-12-20T17:00:00.000Z")), false);
+  // ບໍ່ມີວັນທີປິດ
+  assert.equal(isMandatoryDueOn({ ...form, schedule: {} }, "2026-12-20", lastDay), false);
+});
+
+// ---------- ກັ່ນຕອງເດືອນ ----------
+const NOW = new Date("2026-12-17T03:00:00Z"); // 10:00 ເວລາລາວ
+
+test("selectableFormMonths: ເດືອນນີ້ + ຍ້ອນຫຼັງ 3 ເດືອນ, ຂ້າມປີ", () => {
+  assert.deepEqual(selectableFormMonths(NOW), ["2026-12", "2026-11", "2026-10", "2026-09"]);
+  assert.deepEqual(selectableFormMonths(new Date("2027-01-31T17:30:00Z")), ["2027-02", "2027-01", "2026-12", "2026-11"]);
+});
+
+test("vientianeMonthRange: ຂອບເດືອນຕາມເວລາລາວ", () => {
+  const r = vientianeMonthRange("2026-12")!;
+  assert.equal(new Date(r.startMs).toISOString(), "2026-11-30T17:00:00.000Z");
+  assert.equal(new Date(r.endMs).toISOString(), "2026-12-31T17:00:00.000Z");
+  assert.equal(vientianeMonthRange("2026-13"), null);
+  assert.equal(vientianeMonthRange("bad"), null);
+});
+
+test("isFormInMonth: ຊ່ວງເປີດຄາບກ່ຽວກັບເດືອນ", () => {
+  // ເປີດ ພ.ຈ ຍັງເປີດຢູ່ → ພ.ຈ ແລະ ທ.ວ, ບໍ່ແມ່ນ ຕ.ລ
+  const open = { status: "open", openedAt: "2026-11-20T02:00:00Z" };
+  assert.equal(isFormInMonth(open, "2026-11", NOW), true);
+  assert.equal(isFormInMonth(open, "2026-12", NOW), true);
+  assert.equal(isFormInMonth(open, "2026-10", NOW), false);
+
+  // ເປີດ ກ.ຍ ປິດ ຕ.ລ → ກ.ຍ, ຕ.ລ ເທົ່ານັ້ນ
+  const closed = { status: "closed", openedAt: "2026-09-25T02:00:00Z", closedAt: "2026-10-05T02:00:00Z" };
+  assert.equal(isFormInMonth(closed, "2026-09", NOW), true);
+  assert.equal(isFormInMonth(closed, "2026-10", NOW), true);
+  assert.equal(isFormInMonth(closed, "2026-11", NOW), false);
+
+  // ຮອດ closeAt ແລ້ວ (cron ຍັງບໍ່ປ່ຽນ status) → ນັບເປັນປິດ
+  const expired = { status: "open", openedAt: "2026-10-01T02:00:00Z", schedule: { closeAt: "2026-10-31T16:50:00Z" } };
+  assert.equal(isFormInMonth(expired, "2026-10", NOW), true);
+  assert.equal(isFormInMonth(expired, "2026-11", NOW), false);
+
+  // ປິດ 31/10 23:30 ເວລາລາວ = ຍັງເປັນ ຕ.ລ
+  const lateClose = { status: "closed", openedAt: "2026-10-01T02:00:00Z", closedAt: "2026-10-31T16:30:00Z" };
+  assert.equal(isFormInMonth(lateClose, "2026-11", NOW), false);
+});
+
+test("isFormInMonth: ລໍຖ້າເປີດ → ເດືອນປັດຈຸບັນ; ຮ່າງ → ບໍ່ສະແດງ", () => {
+  const scheduled = { status: "scheduled", schedule: { openAt: "2027-01-05T01:00:00Z" } };
+  assert.equal(isFormInMonth(scheduled, "2026-12", NOW), true);
+  assert.equal(isFormInMonth(scheduled, "2026-11", NOW), false);
+  assert.equal(isFormInMonth({ status: "draft", createdAt: "2026-12-01T00:00:00Z" }, "2026-12", NOW), false);
 });

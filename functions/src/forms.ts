@@ -108,6 +108,105 @@ export function effectiveFormStatus(
   return "open";
 }
 
+// ---------- ບັງຄັບຕອບ ----------
+// settings.mandatory (admin ຕິດ "ບັງຄັບຕອບ" ໃນແທັບຜູ້ຕອບ) — ເວລາປິດຄົງທີ່ 23:50 ເວລາລາວ, admin ເລືອກແຕ່ວັນທີ.
+// ມື້ສຸດທ້າຍ (ວັນທີຂອງ closeAt ຕາມເວລາລາວ) ຜູ້ທີ່ຍັງບໍ່ສົ່ງ → recordCheckOut ບໍ່ໃຫ້ Check-out.
+// admin ມີສຳເນົາ MANDATORY_CLOSE_TIME (services/forms.ts) — ແກ້ໃຫ້ກົງກັນ.
+
+export const MANDATORY_CLOSE_TIME = "23:50";
+
+const VIENTIANE_OFFSET_MS = 7 * 60 * 60 * 1000;
+
+// ISO → "YYYY-MM-DD" ຕາມເວລາລາວ (UTC+7, ບໍ່ມີ DST) — null ຖ້າຮູບແບບຜິດ
+export function vientianeDateOf(iso: string | null | undefined): string | null {
+  if (!iso) return null;
+  const t = new Date(iso).getTime();
+  if (Number.isNaN(t)) return null;
+  return new Date(t + VIENTIANE_OFFSET_MS).toISOString().slice(0, 10);
+}
+
+/**
+ * ຟອມນີ້ບັງຄັບໃຫ້ຕອບກ່ອນ Check-out ໃນມື້ isoDate ບໍ່ — ບັງຄັບຕອບ + ຍັງເປີດຢູ່ + ມື້ນີ້ຄືວັນທີປິດ.
+ * (ບໍ່ໄດ້ກວດວ່າຕອບແລ້ວ ຫຼື ຢູ່ໃນກຸ່ມເປົ້າໝາຍ — ຜູ້ເອີ້ນກວດເອງ)
+ */
+export function isMandatoryDueOn(
+  form: { status?: unknown; schedule?: FormSchedule; settings?: { mandatory?: unknown } },
+  isoDate: string,
+  now: Date,
+): boolean {
+  if (form.settings?.mandatory !== true) return false;
+  if (effectiveFormStatus(form.status, form.schedule, now) !== "open") return false;
+  return vientianeDateOf(form.schedule?.closeAt) === isoDate;
+}
+
+// ---------- ກັ່ນຕອງລາຍການຕາມເດືອນ (listMyForms) ----------
+// portal ເລືອກເດືອນປັດຈຸບັນ ຫຼື ຍ້ອນຫຼັງ 3 ເດືອນ. ຟອມຢູ່ໃນເດືອນ = ຊ່ວງເປີດ [ເປີດ, ປິດ] ຄາບກ່ຽວກັບເດືອນນັ້ນ
+// (ເປີດ ຫຼື ປິດ ໃນເດືອນ, ຫຼື ເປີດຂ້າມເດືອນ). ຍັງເປີດຢູ່ = ປິດ "ດຽວນີ້". ລໍຖ້າເປີດ (scheduled) → ເດືອນປັດຈຸບັນເທົ່ານັ້ນ.
+
+export const FORM_MONTHS_BACK = 3;
+
+// "YYYY-MM" ຕາມເວລາລາວ
+export function vientianeMonthOf(date: Date): string {
+  return new Date(date.getTime() + VIENTIANE_OFFSET_MS).toISOString().slice(0, 7);
+}
+
+// ເດືອນທີ່ເລືອກໄດ້: ເດືອນປັດຈຸບັນ + ຍ້ອນຫຼັງ FORM_MONTHS_BACK ເດືອນ (ໃໝ່ → ເກົ່າ)
+export function selectableFormMonths(now: Date): string[] {
+  const [y, m] = vientianeMonthOf(now).split("-").map(Number);
+  return Array.from({ length: FORM_MONTHS_BACK + 1 }, (_, i) => {
+    const d = new Date(Date.UTC(y, m - 1 - i, 1));
+    return d.toISOString().slice(0, 7);
+  });
+}
+
+// [ເລີ່ມ, ສິ້ນສຸດ) ຂອງເດືອນ (ms) ຕາມເວລາລາວ — null ຖ້າຮູບແບບຜິດ
+export function vientianeMonthRange(month: string): { startMs: number; endMs: number } | null {
+  const match = /^(\d{4})-(\d{2})$/.exec(month);
+  if (!match) return null;
+  const y = Number(match[1]);
+  const m = Number(match[2]);
+  if (m < 1 || m > 12) return null;
+  return {
+    startMs: Date.UTC(y, m - 1, 1) - VIENTIANE_OFFSET_MS,
+    endMs: Date.UTC(y, m, 1) - VIENTIANE_OFFSET_MS,
+  };
+}
+
+const msOf = (iso: string | null | undefined) => {
+  if (!iso) return NaN;
+  return new Date(iso).getTime();
+};
+
+export function isFormInMonth(
+  form: {
+    status?: unknown;
+    schedule?: FormSchedule;
+    openedAt?: string;
+    closedAt?: string;
+    createdAt?: string;
+  },
+  month: string,
+  now: Date,
+): boolean {
+  const range = vientianeMonthRange(month);
+  if (!range) return false;
+  const state = effectiveFormStatus(form.status, form.schedule, now);
+  if (state === "draft") return false;
+  if (state === "scheduled") return month === vientianeMonthOf(now);
+
+  const candidates = [msOf(form.openedAt), msOf(form.schedule?.openAt), msOf(form.createdAt)];
+  const startMs = candidates.find((t) => !Number.isNaN(t));
+  let endMs = now.getTime();
+  if (state === "closed") {
+    // ປິດດ້ວຍມື (closedAt) ຫຼື ຮອດເວລາປິດ (schedule.closeAt) — ອັນໃດກ່ອນ
+    const ends = [msOf(form.closedAt), msOf(form.schedule?.closeAt)].filter((t) => !Number.isNaN(t));
+    endMs = ends.length ? Math.min(...ends, now.getTime()) : (startMs ?? NaN);
+  }
+  if (startMs === undefined) return !Number.isNaN(endMs) && endMs >= range.startMs && endMs < range.endMs;
+  if (Number.isNaN(endMs)) endMs = startMs;
+  return startMs < range.endMs && endMs >= range.startMs;
+}
+
 // ---------- ຈັບເວລາຕອບ ----------
 // settings.timeLimitMinutes > 0 → ພະນັກງານກົດ "ພ້ອມ" (startMyForm) ກ່ອນຈຶ່ງເຫັນຄຳຖາມ; startedAt ເກັບຄັ້ງດຽວ
 // (forms/{id}/attempts/{uid}) — ອອກແລ້ວເຂົ້າໃໝ່ ເວລາຍັງນັບຕໍ່. ໝົດເວລາ = ຄົບເວລາຕອບ ຫຼື ຟອມປິດ ແລ້ວແຕ່ອັນໃດກ່ອນ

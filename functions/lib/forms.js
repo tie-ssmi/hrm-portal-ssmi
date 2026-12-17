@@ -10,9 +10,15 @@
 // ພະນັກງານມີສິດຕອບ ຖ້າ key ຂອງຕົນ (employeeAudienceKeys, ຄິດຈາກຂໍ້ມູນປັດຈຸບັນ) ກົງກັບ key ໃດໜຶ່ງ
 // ແລະ ບໍ່ຢູ່ໃນ form.audienceExcludedUids (admin ຕັດອອກ — query ບໍ່ໄດ້, ກອງຫຼັງ query).
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.branchingQuestionOf = exports.SUBMIT_TARGET = exports.drawGroupKey = exports.OWN_GROUP = exports.isChoiceType = exports.DEFAULT_RATING_MAX = exports.LONG_TEXT_MAX = exports.SHORT_TEXT_MAX = exports.TIMER_PARTIAL_WINDOW_MS = exports.TIMER_GRACE_MS = exports.MAX_TIME_LIMIT_MINUTES = exports.VOTE_REASON_MAX = void 0;
+exports.branchingQuestionOf = exports.SUBMIT_TARGET = exports.drawGroupKey = exports.OWN_GROUP = exports.isChoiceType = exports.DEFAULT_RATING_MAX = exports.LONG_TEXT_MAX = exports.SHORT_TEXT_MAX = exports.TIMER_PARTIAL_WINDOW_MS = exports.TIMER_GRACE_MS = exports.MAX_TIME_LIMIT_MINUTES = exports.FORM_MONTHS_BACK = exports.MANDATORY_CLOSE_TIME = exports.VOTE_REASON_MAX = void 0;
 exports.toVoteAnswer = toVoteAnswer;
 exports.effectiveFormStatus = effectiveFormStatus;
+exports.vientianeDateOf = vientianeDateOf;
+exports.isMandatoryDueOn = isMandatoryDueOn;
+exports.vientianeMonthOf = vientianeMonthOf;
+exports.selectableFormMonths = selectableFormMonths;
+exports.vientianeMonthRange = vientianeMonthRange;
+exports.isFormInMonth = isFormInMonth;
 exports.toTimeLimitMinutes = toTimeLimitMinutes;
 exports.attemptDeadline = attemptDeadline;
 exports.employeeAudienceKeys = employeeAudienceKeys;
@@ -59,6 +65,92 @@ function effectiveFormStatus(status, schedule, now) {
     if (reached(schedule === null || schedule === void 0 ? void 0 : schedule.closeAt, now))
         return "closed";
     return "open";
+}
+// ---------- ບັງຄັບຕອບ ----------
+// settings.mandatory (admin ຕິດ "ບັງຄັບຕອບ" ໃນແທັບຜູ້ຕອບ) — ເວລາປິດຄົງທີ່ 23:50 ເວລາລາວ, admin ເລືອກແຕ່ວັນທີ.
+// ມື້ສຸດທ້າຍ (ວັນທີຂອງ closeAt ຕາມເວລາລາວ) ຜູ້ທີ່ຍັງບໍ່ສົ່ງ → recordCheckOut ບໍ່ໃຫ້ Check-out.
+// admin ມີສຳເນົາ MANDATORY_CLOSE_TIME (services/forms.ts) — ແກ້ໃຫ້ກົງກັນ.
+exports.MANDATORY_CLOSE_TIME = "23:50";
+const VIENTIANE_OFFSET_MS = 7 * 60 * 60 * 1000;
+// ISO → "YYYY-MM-DD" ຕາມເວລາລາວ (UTC+7, ບໍ່ມີ DST) — null ຖ້າຮູບແບບຜິດ
+function vientianeDateOf(iso) {
+    if (!iso)
+        return null;
+    const t = new Date(iso).getTime();
+    if (Number.isNaN(t))
+        return null;
+    return new Date(t + VIENTIANE_OFFSET_MS).toISOString().slice(0, 10);
+}
+/**
+ * ຟອມນີ້ບັງຄັບໃຫ້ຕອບກ່ອນ Check-out ໃນມື້ isoDate ບໍ່ — ບັງຄັບຕອບ + ຍັງເປີດຢູ່ + ມື້ນີ້ຄືວັນທີປິດ.
+ * (ບໍ່ໄດ້ກວດວ່າຕອບແລ້ວ ຫຼື ຢູ່ໃນກຸ່ມເປົ້າໝາຍ — ຜູ້ເອີ້ນກວດເອງ)
+ */
+function isMandatoryDueOn(form, isoDate, now) {
+    var _a, _b;
+    if (((_a = form.settings) === null || _a === void 0 ? void 0 : _a.mandatory) !== true)
+        return false;
+    if (effectiveFormStatus(form.status, form.schedule, now) !== "open")
+        return false;
+    return vientianeDateOf((_b = form.schedule) === null || _b === void 0 ? void 0 : _b.closeAt) === isoDate;
+}
+// ---------- ກັ່ນຕອງລາຍການຕາມເດືອນ (listMyForms) ----------
+// portal ເລືອກເດືອນປັດຈຸບັນ ຫຼື ຍ້ອນຫຼັງ 3 ເດືອນ. ຟອມຢູ່ໃນເດືອນ = ຊ່ວງເປີດ [ເປີດ, ປິດ] ຄາບກ່ຽວກັບເດືອນນັ້ນ
+// (ເປີດ ຫຼື ປິດ ໃນເດືອນ, ຫຼື ເປີດຂ້າມເດືອນ). ຍັງເປີດຢູ່ = ປິດ "ດຽວນີ້". ລໍຖ້າເປີດ (scheduled) → ເດືອນປັດຈຸບັນເທົ່ານັ້ນ.
+exports.FORM_MONTHS_BACK = 3;
+// "YYYY-MM" ຕາມເວລາລາວ
+function vientianeMonthOf(date) {
+    return new Date(date.getTime() + VIENTIANE_OFFSET_MS).toISOString().slice(0, 7);
+}
+// ເດືອນທີ່ເລືອກໄດ້: ເດືອນປັດຈຸບັນ + ຍ້ອນຫຼັງ FORM_MONTHS_BACK ເດືອນ (ໃໝ່ → ເກົ່າ)
+function selectableFormMonths(now) {
+    const [y, m] = vientianeMonthOf(now).split("-").map(Number);
+    return Array.from({ length: exports.FORM_MONTHS_BACK + 1 }, (_, i) => {
+        const d = new Date(Date.UTC(y, m - 1 - i, 1));
+        return d.toISOString().slice(0, 7);
+    });
+}
+// [ເລີ່ມ, ສິ້ນສຸດ) ຂອງເດືອນ (ms) ຕາມເວລາລາວ — null ຖ້າຮູບແບບຜິດ
+function vientianeMonthRange(month) {
+    const match = /^(\d{4})-(\d{2})$/.exec(month);
+    if (!match)
+        return null;
+    const y = Number(match[1]);
+    const m = Number(match[2]);
+    if (m < 1 || m > 12)
+        return null;
+    return {
+        startMs: Date.UTC(y, m - 1, 1) - VIENTIANE_OFFSET_MS,
+        endMs: Date.UTC(y, m, 1) - VIENTIANE_OFFSET_MS,
+    };
+}
+const msOf = (iso) => {
+    if (!iso)
+        return NaN;
+    return new Date(iso).getTime();
+};
+function isFormInMonth(form, month, now) {
+    var _a, _b;
+    const range = vientianeMonthRange(month);
+    if (!range)
+        return false;
+    const state = effectiveFormStatus(form.status, form.schedule, now);
+    if (state === "draft")
+        return false;
+    if (state === "scheduled")
+        return month === vientianeMonthOf(now);
+    const candidates = [msOf(form.openedAt), msOf((_a = form.schedule) === null || _a === void 0 ? void 0 : _a.openAt), msOf(form.createdAt)];
+    const startMs = candidates.find((t) => !Number.isNaN(t));
+    let endMs = now.getTime();
+    if (state === "closed") {
+        // ປິດດ້ວຍມື (closedAt) ຫຼື ຮອດເວລາປິດ (schedule.closeAt) — ອັນໃດກ່ອນ
+        const ends = [msOf(form.closedAt), msOf((_b = form.schedule) === null || _b === void 0 ? void 0 : _b.closeAt)].filter((t) => !Number.isNaN(t));
+        endMs = ends.length ? Math.min(...ends, now.getTime()) : (startMs !== null && startMs !== void 0 ? startMs : NaN);
+    }
+    if (startMs === undefined)
+        return !Number.isNaN(endMs) && endMs >= range.startMs && endMs < range.endMs;
+    if (Number.isNaN(endMs))
+        endMs = startMs;
+    return startMs < range.endMs && endMs >= range.startMs;
 }
 // ---------- ຈັບເວລາຕອບ ----------
 // settings.timeLimitMinutes > 0 → ພະນັກງານກົດ "ພ້ອມ" (startMyForm) ກ່ອນຈຶ່ງເຫັນຄຳຖາມ; startedAt ເກັບຄັ້ງດຽວ
